@@ -1,0 +1,11 @@
+.tsp_api_token
+.env
+.env.*
+cache/
+__pycache__/
+*.py[cod]
+*.parquet
+*.log
+.venv/
+.pytest_cache/
+.DS_Store

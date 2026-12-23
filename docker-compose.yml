@@ -1,0 +1,38 @@
+services:
+  free-data-sidecar:
+    build: .
+    image: tsp-free-data-sidecar:latest
+    container_name: free-data-sidecar
+    restart: unless-stopped
+    networks:
+      - tsp-net
+    environment:
+      - TZ=Asia/Shanghai
+      - SIDECAR_PORT=3021
+      - SIDECAR_CACHE_DIR=/cache
+      - TSP_DATA_DIR=/tsp_data
+      - FULL_MINUTE_RETENTION_DAYS=7
+      - AGGREGATOR_INTERVAL_SEC=10
+      - HTTPX_LOG_LEVEL=WARNING
+      - HTTP_PROXY=
+      - HTTPS_PROXY=
+      - http_proxy=
+      - https_proxy=
+      # 未来若开通 Windows 宿主机 miniQMT，取消下一行注释：
+      # - QMT_BRIDGE_URL=http://host.docker.internal:18080
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+    volumes:
+      - /home/hurri/tsp-free-sidecar/cache:/cache
+      - /home/hurri/data:/tsp_data:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:13021:3021"
+
+networks:
+  tsp-net:
+    external: true

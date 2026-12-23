@@ -1,0 +1,474 @@
+"""盘中全市场快照实时聚合 1m K 线（O(1) 二级索引）+ 盘后校准守护任务。"""
+from __future__ import annotations
+
+import asyncio
+import gc
+import logging
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from app.config import settings
+from app.providers.http_sources import http_sources
+from app.storage import storage
+from app.symbols import registry
+
+logger = logging.getLogger(__name__)
+
+_BJ_TZ = ZoneInfo("Asia/Shanghai")
+_MIN_FINALIZE_SYMBOLS = 4000
+_MIN_FINALIZE_ROWS = 800_000
+_MIN_BARS_PER_FULL_SYMBOL = 235
+_MIN_FULL_SYMBOL_RATIO = 0.95
+_MIN_FULL_QUOTES_COUNT = 3000
+_MIN_FINALIZE_SH = 1000
+_MIN_FINALIZE_SZ = 1000
+_MIN_FINALIZE_BJ = 100
+
+
+def _bj_now() -> datetime:
+    return datetime.now(_BJ_TZ).replace(tzinfo=None)
+
+
+def is_trading_window(now: datetime) -> bool:
+    if now.weekday() >= 5:
+        return False
+    hhmm = now.hour * 100 + now.minute
+    return (925 <= hhmm <= 1132) or (1258 <= hhmm <= 1503)
+
+
+def is_intraday_session_active(now: datetime) -> bool:
+    """交易日盘中完整生命周期（含 11:33~12:57 午休与 15:03~15:05 收盘缓冲），期间不得清空当日内存分时。"""
+    if now.weekday() >= 5:
+        return False
+    hhmm = now.hour * 100 + now.minute
+    return 925 <= hhmm <= 1505
+
+
+def expected_intraday_slots(now: datetime) -> int:
+    """按北京时间计算当日此刻理论上已应累计的 1m 槽位数（0~240）。"""
+    hhmm = now.hour * 100 + now.minute
+    if hhmm < 931:
+        return 0
+    if hhmm <= 1130:
+        return (now.hour - 9) * 60 + (now.minute - 30)
+    if hhmm <= 1300:
+        return 120
+    if hhmm <= 1500:
+        return 120 + (now.hour - 13) * 60 + now.minute
+    return 240
+
+
+def finalizable_trading_days(recent_days: list[str], now: datetime) -> list[str]:
+    """仅返回已收盘可安全封账的交易日（盘中绝不提前封账当日）。"""
+    today_str = now.strftime("%Y-%m-%d")
+    hhmm = now.hour * 100 + now.minute
+    out: list[str] = []
+    for d in recent_days:
+        if d < today_str or (d == today_str and hhmm >= 1506):
+            out.append(d)
+    return out
+
+
+def check_day_1m_completeness(day_str: str, day_bars: list[dict]) -> tuple[bool, dict]:
+    """校验单日全市场 1m 数据是否达到封账标准（标的数、总行数、每股满根率、收盘 15:00 硬锚）。"""
+    per_sym: dict[str, int] = defaultdict(int)
+    max_dt = ""
+    for b in day_bars:
+        sym = b.get("symbol")
+        dt_s = b.get("datetime") or ""
+        if sym:
+            per_sym[sym] += 1
+        if dt_s > max_dt:
+            max_dt = dt_s
+
+    unique_syms = len(per_sym)
+    row_cnt = len(day_bars)
+    full_syms = sum(1 for c in per_sym.values() if c >= _MIN_BARS_PER_FULL_SYMBOL)
+    full_ratio = (full_syms / unique_syms) if unique_syms else 0.0
+    sh_syms = sum(1 for s in per_sym if s.endswith(".SH"))
+    sz_syms = sum(1 for s in per_sym if s.endswith(".SZ"))
+    bj_syms = sum(1 for s in per_sym if s.endswith(".BJ"))
+    has_close_bar = max_dt >= f"{day_str} 15:00:00"
+    ok = (
+        unique_syms >= _MIN_FINALIZE_SYMBOLS
+        and row_cnt >= _MIN_FINALIZE_ROWS
+        and full_syms >= _MIN_FINALIZE_SYMBOLS
+        and full_ratio >= _MIN_FULL_SYMBOL_RATIO
+        and sh_syms >= _MIN_FINALIZE_SH
+        and sz_syms >= _MIN_FINALIZE_SZ
+        and bj_syms >= _MIN_FINALIZE_BJ
+        and has_close_bar
+    )
+    return ok, {
+        "symbols": unique_syms,
+        "rows": row_cnt,
+        "full_symbols": full_syms,
+        "full_ratio": round(full_ratio, 4),
+        "exchanges": {"SH": sh_syms, "SZ": sz_syms, "BJ": bj_syms},
+        "max_dt": max_dt,
+        "has_close_bar": has_close_bar,
+    }
+
+
+def _minute_slot_from_ts(ts_ms: int, fallback_day: str) -> str | None:
+    dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=_BJ_TZ).replace(tzinfo=None)
+    if dt.strftime("%Y-%m-%d") != fallback_day:
+        return None
+    hhmm = dt.hour * 100 + dt.minute
+    if 925 <= hhmm <= 930:
+        slot = dt.replace(hour=9, minute=31, second=0, microsecond=0)
+    elif 931 <= hhmm < 1130:
+        slot = dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    elif 1130 <= hhmm <= 1132:
+        slot = dt.replace(hour=11, minute=30, second=0, microsecond=0)
+    elif 1258 <= hhmm <= 1300:
+        slot = dt.replace(hour=13, minute=1, second=0, microsecond=0)
+    elif 1301 <= hhmm < 1500:
+        slot = dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    elif 1500 <= hhmm <= 1503:
+        slot = dt.replace(hour=15, minute=0, second=0, microsecond=0)
+    else:
+        return None
+    return slot.strftime("%Y-%m-%d %H:%M:%S")
+
+
+class IntradayAggregator:
+    """盘中全市场分钟聚合与 O(1) 按标的查询缓存。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._day: str = ""
+        # 二级索引: symbol -> {datetime_str: bar}，避免单股/批量扫描全表 190 万条
+        self._bars: dict[str, dict[str, dict]] = {}
+        self._slots_seen: set[str] = set()
+        self._prev_cum: dict[str, tuple[float, float]] = {}
+        self._latest_quotes: dict[str, dict] = {}
+        self._latest_quotes_ts: float = 0.0
+        self._running = False
+        self._task: asyncio.Task | None = None
+        self._reconciling = False
+        self._last_reconcile_attempt_ts: float = 0.0
+
+    def _reset_if_new_day(self, day_str: str) -> None:
+        if self._day != day_str:
+            self._day = day_str
+            self._bars.clear()
+            self._slots_seen.clear()
+            self._prev_cum.clear()
+
+    def has_memory_coverage(self, day_str: str) -> bool:
+        with self._lock:
+            return self._day == day_str and len(self._slots_seen) >= 238 and len(self._bars) >= _MIN_FINALIZE_SYMBOLS
+
+    def has_intraday_coverage(self, day_str: str, now: datetime | None = None) -> bool:
+        """校验当日内存是否从早盘起连续覆盖至今（未因午休清空、晚开机或中途休眠丢失段）。"""
+        cur = now or _bj_now()
+        if cur.strftime("%Y-%m-%d") != day_str:
+            return self.has_memory_coverage(day_str)
+        expected = expected_intraday_slots(cur)
+        if expected <= 0:
+            return False
+        hhmm = cur.hour * 100 + cur.minute
+        with self._lock:
+            if self._day != day_str or len(self._bars) < _MIN_FINALIZE_SYMBOLS or not self._slots_seen:
+                return False
+            min_slot = min(self._slots_seen)
+            max_slot = max(self._slots_seen)
+            if min_slot > f"{day_str} 09:33:00":
+                return False
+            if len(self._slots_seen) < max(1, expected - 3):
+                return False
+            if hhmm >= 1305 and max_slot < f"{day_str} 13:01:00":
+                return False
+            return True
+
+    def should_release_memory(self, now: datetime) -> bool:
+        """判断此刻释放 _bars 是否安全：盘中（含午休）绝不释放当日内存，仅跨日/封账后/16点后释放。"""
+        with self._lock:
+            if not self._bars:
+                return False
+            cur_day = self._day
+        today_str = now.strftime("%Y-%m-%d")
+        if cur_day != today_str:
+            return True
+        if is_intraday_session_active(now):
+            return False
+        return storage.is_day_finalized(cur_day) or (now.hour >= 16)
+
+    def _release_memory_if_safe(self, now: datetime) -> bool:
+        if not self.should_release_memory(now):
+            return False
+        with self._lock:
+            self._day = ""
+            self._bars.clear()
+            self._slots_seen.clear()
+            self._prev_cum.clear()
+        gc.collect()
+        return True
+
+    def has_full_day_coverage(self, day_str: str) -> bool:
+        return self.has_memory_coverage(day_str) or storage.is_day_finalized(day_str)
+
+    def ingest_quotes(self, quotes: list[dict]) -> None:
+        now = _bj_now()
+        day_str = now.strftime("%Y-%m-%d")
+        now_ts = time.time()
+        hhmm = now.hour * 100 + now.minute
+        with self._lock:
+            gap_sec = (now_ts - self._latest_quotes_ts) if self._latest_quotes_ts > 0 else 0.0
+            is_resume = gap_sec > 90.0
+            if quotes:
+                for q in quotes:
+                    self._latest_quotes[q["symbol"]] = q
+                self._latest_quotes_ts = now_ts
+
+            if not is_trading_window(now):
+                return
+
+            self._reset_if_new_day(day_str)
+
+            for q in quotes:
+                sym = q["symbol"]
+                last = q.get("last_price")
+                if last is None or last <= 0:
+                    continue
+                slot = _minute_slot_from_ts(int(q.get("timestamp") or int(now_ts * 1000)), day_str)
+                if not slot:
+                    continue
+                cum_vol = float(q.get("volume") or 0.0)
+                cum_amt = float(q.get("amount") or 0.0)
+                # 09:32 后冷启动首帧或休眠超过 90 秒恢复时，仅同步累计基线，避免把历史累计量压进单根 1m K 线
+                if (sym not in self._prev_cum or is_resume) and hhmm >= 932:
+                    self._prev_cum[sym] = (cum_vol, cum_amt)
+                    continue
+                prev_vol, prev_amt = self._prev_cum.get(sym, (0.0, 0.0))
+                delta_vol = max(0.0, cum_vol - prev_vol)
+                delta_amt = max(0.0, cum_amt - prev_amt)
+                self._prev_cum[sym] = (cum_vol, cum_amt)
+
+                sym_map = self._bars.get(sym)
+                if sym_map is None:
+                    sym_map = {}
+                    self._bars[sym] = sym_map
+
+                bar = sym_map.get(slot)
+                if bar is None:
+                    sym_map[slot] = {
+                        "symbol": sym,
+                        "datetime": slot,
+                        "open": last,
+                        "high": last,
+                        "low": last,
+                        "close": last,
+                        "volume": round(delta_vol, 2),
+                        "amount": round(delta_amt, 2),
+                    }
+                else:
+                    bar["high"] = max(bar["high"], last)
+                    bar["low"] = min(bar["low"], last)
+                    bar["close"] = last
+                    bar["volume"] = round(bar["volume"] + delta_vol, 2)
+                    bar["amount"] = round(bar["amount"] + delta_amt, 2)
+                self._slots_seen.add(slot)
+
+    def get_cached_quotes_with_ts(self) -> tuple[list[dict] | None, float]:
+        with self._lock:
+            if not self._latest_quotes:
+                return None, 0.0
+            return list(self._latest_quotes.values()), self._latest_quotes_ts
+
+    def get_cached_quotes(self, max_age_sec: float = 12.0) -> list[dict] | None:
+        quotes, ts = self.get_cached_quotes_with_ts()
+        if not quotes or (time.time() - ts) > max_age_sec:
+            return None
+        return quotes
+
+    def get_day_bars(
+        self,
+        day_str: str,
+        symbols: list[str] | None = None,
+        start_s: str | None = None,
+        end_s: str | None = None,
+    ) -> list[dict]:
+        rows: list[dict] = []
+        with self._lock:
+            if self._day != day_str or not self._bars:
+                return []
+            if symbols:
+                for sym in symbols:
+                    sym_map = self._bars.get(sym)
+                    if not sym_map:
+                        continue
+                    for dt_s, bar in sym_map.items():
+                        if start_s and dt_s < start_s:
+                            continue
+                        if end_s and dt_s > end_s:
+                            continue
+                        rows.append(bar)
+            else:
+                for sym_map in self._bars.values():
+                    for dt_s, bar in sym_map.items():
+                        if start_s and dt_s < start_s:
+                            continue
+                        if end_s and dt_s > end_s:
+                            continue
+                        rows.append(bar)
+        rows.sort(key=lambda r: (r["symbol"], r["datetime"]))
+        return rows
+
+    def get_today_bars(
+        self,
+        symbols: list[str] | None = None,
+        start_s: str | None = None,
+        end_s: str | None = None,
+    ) -> list[dict]:
+        return self.get_day_bars(_bj_now().strftime("%Y-%m-%d"), symbols, start_s, end_s)
+
+    def memory_stats(self) -> dict:
+        with self._lock:
+            total_bars = sum(len(v) for v in self._bars.values())
+            return {
+                "day": self._day,
+                "bars": total_bars,
+                "symbols_count": len(self._bars),
+                "slots_seen": len(self._slots_seen),
+                "cached_quotes": len(self._latest_quotes),
+            }
+
+    async def refresh_full_quotes_once(self) -> list[dict]:
+        symbols = registry.all_symbols(include_etf=True, include_index=True)
+        if not symbols:
+            return []
+        quotes = await http_sources.fetch_qq_quotes_batch(symbols, batch_size=60, concurrency=12)
+        if len(quotes) >= _MIN_FULL_QUOTES_COUNT:
+            self.ingest_quotes(quotes)
+        elif quotes:
+            logger.warning("全市场快照返回数量不足 (%d < %d), 跳过覆盖缓存", len(quotes), _MIN_FULL_QUOTES_COUNT)
+        return quotes
+
+    async def reconcile_with_tencent(self, days: int = 5, auto_prune: bool = True, force: bool = False) -> dict:
+        """使用腾讯 5 日 1m 接口并发校准/补齐最近 1~5 个已收盘交易日全市场（含北交所）1m 分区。"""
+        if self._reconciling:
+            return {"status": "already_running"}
+        self._reconciling = True
+        t0 = time.perf_counter()
+        try:
+            symbols = registry.all_symbols(include_etf=True, include_index=True)
+            bj_symbols_total = sum(1 for s in symbols if s.endswith(".BJ"))
+            ndays = max(1, min(days, 5))
+            sem = asyncio.Semaphore(12)
+            day_buckets: dict[str, list[dict]] = defaultdict(list)
+
+            async def _pull_qq(sym: str) -> tuple[str, list[dict]]:
+                async with sem:
+                    return sym, await http_sources.fetch_qq_5d_1m(sym)
+
+            results = await asyncio.gather(*(_pull_qq(s) for s in symbols))
+            bj_syms_ok = 0
+            bj_rows_cnt = 0
+            for sym, bars in results:
+                if not bars:
+                    continue
+                if sym.endswith(".BJ"):
+                    bj_syms_ok += 1
+                    bj_rows_cnt += len(bars)
+                for b in bars:
+                    day_buckets[b["datetime"][:10]].append(b)
+
+            now = _bj_now()
+            today_str = now.strftime("%Y-%m-%d")
+            recent_days = sorted(day_buckets.keys())[-ndays:]
+            target_days = finalizable_trading_days(recent_days, now)
+            written_summary: dict[str, int] = {}
+            skipped_incomplete: dict[str, tuple[int, int]] = {}
+            for day_str in target_days:
+                if not force and storage.is_day_finalized(day_str) and day_str != today_str:
+                    continue
+                day_bars = day_buckets[day_str]
+                ok, meta = check_day_1m_completeness(day_str, day_bars)
+                if not ok:
+                    logger.warning(
+                        "校准数据完整度不足，拒绝封账 %s (symbols=%d, rows=%d, full=%d, ratio=%.2f%%, exchanges=%s, max_dt=%s)",
+                        day_str,
+                        meta["symbols"],
+                        meta["rows"],
+                        meta["full_symbols"],
+                        meta["full_ratio"] * 100.0,
+                        meta.get("exchanges"),
+                        meta["max_dt"],
+                    )
+                    skipped_incomplete[day_str] = (meta["symbols"], meta["rows"])
+                    continue
+                cnt = storage.write_day_1m(day_str, day_bars, finalize=True, auto_prune=auto_prune)
+                written_summary[day_str] = cnt
+
+            self._release_memory_if_safe(now)
+
+            elapsed = round(time.perf_counter() - t0, 1)
+            logger.info(
+                "全市场 1m 校准完成: written=%s, skipped=%s, bj_syms=%d/%d, bj_rows=%d, elapsed=%.1fs",
+                written_summary, skipped_incomplete, bj_syms_ok, bj_symbols_total, bj_rows_cnt, elapsed,
+            )
+            return {
+                "status": "ok",
+                "written": written_summary,
+                "skipped": skipped_incomplete,
+                "bj_symbols_ok": bj_syms_ok,
+                "bj_symbols_total": bj_symbols_total,
+                "bj_rows": bj_rows_cnt,
+                "elapsed_sec": elapsed,
+            }
+        finally:
+            self._reconciling = False
+
+    async def _loop(self) -> None:
+        logger.info("盘中聚合守护任务已启动 (interval=%ds)", settings.aggregator_interval_sec)
+        try:
+            registry.refresh_if_needed()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("启动预热警告: %s", exc)
+
+        while self._running:
+            now = _bj_now()
+            try:
+                if is_trading_window(now):
+                    await self.refresh_full_quotes_once()
+                    await asyncio.sleep(settings.aggregator_interval_sec)
+                    continue
+
+                storage.evict_expired_df_cache()
+                self._release_memory_if_safe(now)
+
+                recent_days = await http_sources.fetch_recent_trading_days()
+                closed = finalizable_trading_days(recent_days, now)
+                if closed:
+                    missing = [d for d in closed[-min(5, settings.full_minute_retention_days or 5) :] if not storage.is_day_finalized(d)]
+                    if missing and (time.time() - self._last_reconcile_attempt_ts) >= 300.0:
+                        self._last_reconcile_attempt_ts = time.time()
+                        reconcile_days = min(5, settings.full_minute_retention_days or 5)
+                        await self.reconcile_with_tencent(days=reconcile_days)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("后台聚合循环异常: %s", exc)
+            await asyncio.sleep(20)
+
+    def start(self) -> None:
+        if self._running:
+            return
+        self._running = True
+        self._task = asyncio.create_task(self._loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._task:
+            self._task.cancel()
+            try:
+                await self._task
+            except asyncio.CancelledError:
+                pass
+        await http_sources.close()
+
+
+aggregator = IntradayAggregator()
