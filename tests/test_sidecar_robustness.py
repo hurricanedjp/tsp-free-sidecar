@@ -69,21 +69,19 @@ class SidecarSyncRobustnessTests(unittest.TestCase):
         parts[6] = "100000"
         parts[9], parts[10] = "12.10", "54321"
         parts[11], parts[12] = "12.09", "1000"
-        # 涨停封板时卖一价位为 0.00 / 量 0
+        # 涨停封板时卖一价位为 0.00 / 量 0（合法零值必须保留）
         parts[19], parts[20] = "0.00", "0"
+        # 缺失档位保持空串 ""，不得补 0
         parts[30] = "20261211150000"
         parts[33], parts[34], parts[35] = "12.10", "12.00", "12.10/100000/121000000"
         rec = _parse_qq_quote_line("sz000001", "~".join(parts), {"sz000001": "000001.SZ"})
         self.assertIsNotNone(rec)
         assert rec is not None
-        self.assertEqual(len(rec["bids"]), 5)
-        self.assertEqual(len(rec["asks"]), 5)
-        self.assertEqual(rec["bids"][0], [12.10, 54321])
+        self.assertEqual(rec["bids"], [[12.10, 54321], [12.09, 1000]])
         self.assertIsInstance(rec["bids"][0][1], int)
-        self.assertEqual(rec["bids"][4], [0.0, 0])
-        self.assertEqual(rec["asks"][0], [0.0, 0])
+        self.assertEqual(rec["asks"], [[0.0, 0]])
         self.assertIsInstance(rec["asks"][0][1], int)
-        self.assertEqual(rec["asks"][4], [0.0, 0])
+        self.assertIsNotNone(rec["timestamp"])
 
     def test_03_parse_qq_timestamp_uses_beijing_tz(self) -> None:
         ts_ms = _parse_qq_timestamp("20261211150000")
@@ -462,7 +460,6 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.router_service.datetime") as mock_dt,
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-10", "2026-12-11"])),
                 patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=([], False))),
-                patch("app.router_service.baostock_client.fetch_daily") as mock_bs,
             ):
                 mock_dt.now.return_value = now_sun.replace(tzinfo=_BJ)
                 mock_dt.strptime = datetime.strptime
@@ -473,7 +470,6 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                     "end_time": "2026-12-09",
                 })
             self.assertEqual(rows, [])
-            mock_bs.assert_not_called()
             self.assertEqual(len(router_service._EMPTY_CACHE), 0)
 
             # 若上游明确 200 返回空 (ok=True)，才写入负缓存
@@ -524,13 +520,18 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             bars = _make_sample_bars("2026-12-11", ["000001.SZ"])
             with (
                 patch.object(backfill_history, "storage", st),
+                patch("app.aggregator.storage", st),
                 patch.object(backfill_history.registry, "all_symbols", return_value=["000001.SZ", "600519.SH"]),
+                patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "600519.SH"]),
                 patch.object(backfill_history.http_sources, "fetch_qq_5d_1m", new=AsyncMock(return_value=bars)),
                 patch.object(backfill_history.http_sources, "close", new=AsyncMock()),
                 patch.object(backfill_history, "_bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
             ):
                 await backfill_history.run_backfill("1m", 5, 2, True, True, limit=1)
                 self.assertFalse(st.is_day_finalized("2026-12-11"))
+                self.assertFalse((st._daily_dir / "2026-12-11.parquet").exists())
+                self.assertTrue((st._daily_dir / "2026-12-11.limit_test.part").exists())
                 # 即便 limit=0，未达到全市场完整度门槛也绝不允许封账
                 await backfill_history.run_backfill("1m", 5, 2, True, True, limit=0)
                 self.assertFalse(st.is_day_finalized("2026-12-11"))
@@ -1277,6 +1278,287 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(removed, 1)
             self.assertIsNone(st.day_exchange_counts("2026-12-22"))
             self.assertEqual(st.day_exchange_counts("2026-12-23"), {"SH": 1, "SZ": 0, "BJ": 0, "total": 1})
+
+    async def test_41_reconcile_merges_with_existing_partition_without_losing_symbols(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            agg = IntradayAggregator()
+            day = "2026-12-23"
+            old_syms = [f"60{i:04d}.SH" for i in range(6)] + [f"00{i:04d}.SZ" for i in range(6)]
+            st.write_day_1m(day, _make_sample_bars(day, old_syms), finalize=True, auto_prune=False)
+            # 本轮北交所到达，但 4 只深市标的超时返回空
+            new_syms = [f"60{i:04d}.SH" for i in range(6)] + [f"00{i:04d}.SZ" for i in range(2)] + ["920220.BJ"]
+
+            async def _fake_qq(sym: str) -> list[dict]:
+                return _make_sample_bars(day, [sym]) if sym in new_syms else []
+
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=old_syms + ["920220.BJ"]),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 8),
+                patch("app.aggregator._MIN_FINALIZE_ROWS", 16),
+                patch("app.aggregator._MIN_BARS_PER_FULL_SYMBOL", 2),
+                patch("app.aggregator._MIN_FINALIZE_SH", 1),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 1),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 10, 0)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m", new=AsyncMock(side_effect=_fake_qq)),
+            ):
+                res = await agg.reconcile_with_tencent(days=5, auto_prune=False)
+
+            self.assertEqual(res["written"].get(day), 26)
+            after_syms = {r["symbol"] for r in st.read_day_1m(day)}
+            self.assertEqual(after_syms, set(old_syms) | {"920220.BJ"})
+
+    def test_42_completeness_rejects_missing_close_bar_majority_and_dynamic_baseline_health(self) -> None:
+        import polars as pl
+        from app.aggregator import is_day_partition_healthy
+
+        slots = [
+            f"2026-12-23 {h:02d}:{m:02d}:00"
+            for h, m in [(9, x) for x in range(31, 60)]
+            + [(10, x) for x in range(60)]
+            + [(11, x) for x in range(31)]
+            + [(13, x) for x in range(1, 60)]
+            + [(14, x) for x in range(60)]
+        ][:235]
+        syms = [f"60{i:04d}.SH" for i in range(1200)] + [f"00{i:04d}.SZ" for i in range(2700)] + [f"92{i:04d}.BJ" for i in range(200)]
+        df = pl.DataFrame({
+            "symbol": [s for s in syms for _ in slots],
+            "datetime": slots * len(syms),
+        }).with_columns(*(pl.lit(10.0).alias(c) for c in ("open", "high", "low", "close", "volume", "amount")))
+        # 仅 1 只标的带 15:00 bar，其余全部缺最后 5 分钟，必须被拒
+        df = pl.concat([df, pl.DataFrame({
+            "symbol": ["000001.SH"], "datetime": ["2026-12-23 15:00:00"],
+            "open": [10.0], "high": [10.0], "low": [10.0], "close": [10.0], "volume": [1.0], "amount": [10.0],
+        })])
+        ok, meta = check_day_1m_completeness("2026-12-23", df)
+        self.assertFalse(ok)
+        self.assertFalse(meta["has_close_bar"])
+        self.assertLess(meta["close_ratio"], 0.01)
+
+        # 动态基线健康检查：较健康日 SH 少 225 只 (>2%) 必须判不健康
+        ref = {"SH": 3512, "SZ": 4064, "BJ": 361, "total": 7937}
+        reg = {"SH": 3739, "SZ": 4294, "BJ": 361, "total": 8394}
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            with (
+                patch("app.aggregator.storage", st),
+                patch.object(st, "is_day_finalized", return_value=True),
+                patch.object(st, "day_exchange_counts", return_value={"SH": 3288, "SZ": 4063, "BJ": 361, "total": 7712}),
+            ):
+                self.assertFalse(is_day_partition_healthy("2026-12-22", ref_counts=ref, reg_counts=reg))
+            with (
+                patch("app.aggregator.storage", st),
+                patch.object(st, "is_day_finalized", return_value=True),
+                patch.object(st, "day_exchange_counts", return_value={"SH": 3512, "SZ": 4064, "BJ": 361, "total": 7937}),
+            ):
+                self.assertTrue(is_day_partition_healthy("2026-12-23", ref_counts=ref, reg_counts=reg))
+
+    async def test_43_backfill_limit_and_unfinalized_write_never_overwrite_finalized_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            day = "2026-12-23"
+            full_syms = [f"{i:06d}.SZ" for i in range(20)]
+            st.write_day_1m(day, _make_sample_bars(day, full_syms), finalize=True, auto_prune=False)
+
+            # 1) write_day_1m(finalize=False) 必须拒绝覆盖已封账日分区
+            cnt = st.write_day_1m(day, _make_sample_bars(day, ["000001.SZ"]), finalize=False, auto_prune=False)
+            self.assertEqual(cnt, 0)
+            self.assertEqual(len(st.read_day_1m(day)), 40)
+
+            # 2) backfill --limit 1 必须只写 .limit_test.part，不污染正式分区
+            with (
+                patch.object(backfill_history, "storage", st),
+                patch.object(backfill_history.registry, "all_symbols", return_value=full_syms),
+                patch.object(backfill_history.http_sources, "fetch_qq_5d_1m", new=AsyncMock(side_effect=lambda s: _make_sample_bars(day, [s]))),
+                patch.object(backfill_history.http_sources, "close", new=AsyncMock()),
+                patch.object(backfill_history, "_bj_now", return_value=datetime(2026, 12, 24, 11, 0)),
+            ):
+                await backfill_history.run_backfill("1m", 5, 2, True, True, limit=1)
+            self.assertTrue(st.is_day_finalized(day))
+            self.assertEqual(len(st.read_day_1m(day)), 40)
+            self.assertTrue((st._daily_dir / f"{day}.limit_test.part").exists())
+
+    async def test_44_corrupt_finalized_json_aborts_reconcile_before_any_upstream_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            st._finalized_path.write_text("", encoding="utf-8")
+            agg = IntradayAggregator()
+            qq_mock = AsyncMock(return_value=[])
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=["600519.SH", "000001.SZ", "920220.BJ"]),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m", new=qq_mock),
+            ):
+                with self.assertRaises(RuntimeError):
+                    await agg.reconcile_with_tencent(days=5, auto_prune=False)
+            self.assertEqual(qq_mock.await_count, 0)
+            self.assertFalse(agg._reconciling)
+
+    def test_45_tmp_residue_cleaned_and_latest_day_str_ignores_non_date_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            st.write_day_1m("2026-12-23", _make_sample_bars("2026-12-23", ["000001.SZ"]), finalize=True, auto_prune=False)
+            residue = st._daily_dir / "2026-12-23.tmp.1.parquet"
+            residue.write_bytes(b"PAR1-garbage")
+            # 即使存在残留文件，latest_day_str 也必须正确返回正式分区日期
+            self.assertEqual(st.latest_day_str(), "2026-12-23")
+            # 重新初始化时自动清理残留 tmp 文件
+            st2 = ParquetStorage(Path(tmp))
+            self.assertFalse(residue.exists())
+            self.assertEqual(st2.latest_day_str(), "2026-12-23")
+
+    async def test_46_multi_period_network_outage_never_poisons_neg_cache(self) -> None:
+        backup = dict(router_service._EMPTY_CACHE)
+        try:
+            router_service._EMPTY_CACHE.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                st = ParquetStorage(Path(tmp))
+                with (
+                    patch("app.router_service.storage", st),
+                    patch.object(http_sources, "fetch_sina_kline_result", new=AsyncMock(return_value=([], False))),
+                    patch.object(http_sources, "fetch_eastmoney_kline_result", new=AsyncMock(return_value=([], False))),
+                    patch.object(http_sources, "fetch_qq_mkline_result", new=AsyncMock(return_value=([], False))),
+                ):
+                    r1 = await router_service._fetch_single_symbol_minute(
+                        "600519.SH", datetime(2026, 12, 20), datetime(2026, 12, 24, 15, 0), "stock", "5m"
+                    )
+                self.assertEqual(r1, [])
+                self.assertEqual(len(router_service._EMPTY_CACHE), 0)
+
+                good = [{"symbol": "600519.SH", "datetime": "2026-12-24 09:35:00", "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0, "amount": 1.0}]
+                with (
+                    patch("app.router_service.storage", st),
+                    patch.object(http_sources, "fetch_sina_kline_result", new=AsyncMock(return_value=(good, True))) as sina_mock,
+                ):
+                    r2 = await router_service._fetch_single_symbol_minute(
+                        "600519.SH", datetime(2026, 12, 20), datetime(2026, 12, 24, 15, 0), "stock", "5m"
+                    )
+                self.assertEqual(sina_mock.await_count, 1)
+                self.assertEqual(len(r2), 1)
+        finally:
+            router_service._EMPTY_CACHE.clear()
+            router_service._EMPTY_CACHE.update(backup)
+
+    async def test_47_stale_trading_calendar_does_not_short_circuit_real_trading_day(self) -> None:
+        old_days = list(http_sources._cal_days)
+        old_ts, old_date, old_hhmm = http_sources._cal_ts, http_sources._cal_bj_date, http_sources._cal_bj_hhmm
+        old_stale, old_fail = http_sources._cal_stale, http_sources._cal_last_fail_ts
+        try:
+            http_sources._cal_days = ["2026-12-22", "2026-12-23"]
+            http_sources._cal_ts = 0.0
+            http_sources._cal_bj_date = ""
+            http_sources._cal_stale = False
+            http_sources._cal_last_fail_ts = 0.0
+            expected = [{"symbol": "000001.SZ", "date": "2026-12-24", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "volume": 100.0, "amount": 1000.0}]
+            now_post = datetime(2026, 12, 24, 21, 0)
+            with (
+                patch("app.router_service.datetime") as mock_dt,
+                patch.object(http_sources, "fetch_qq_5d_1m", new=AsyncMock(return_value=[])),
+                patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=(expected, True))) as hist_mock,
+            ):
+                mock_dt.now.return_value = now_post.replace(tzinfo=_BJ)
+                mock_dt.strptime = datetime.strptime
+                mock_dt.fromtimestamp = datetime.fromtimestamp
+                rows = await router_service.handle_daily({
+                    "symbols": ["000001.SZ"],
+                    "start_time": "2026-12-24T00:00:00",
+                    "end_time": "2026-12-24T00:00:00",
+                })
+            self.assertTrue(http_sources.cal_is_stale)
+            self.assertEqual(hist_mock.await_count, 1)
+            self.assertEqual(len(rows), 1)
+        finally:
+            http_sources._cal_days = old_days
+            http_sources._cal_ts = old_ts
+            http_sources._cal_bj_date = old_date
+            http_sources._cal_bj_hhmm = old_hhmm
+            http_sources._cal_stale = old_stale
+            http_sources._cal_last_fail_ts = old_fail
+
+    async def test_48_depth5_outputs_timestamp_and_drops_missing_levels_while_keeping_limit_zero(self) -> None:
+        parts = [""] * 40
+        parts[1], parts[2], parts[3], parts[4], parts[5], parts[6] = "测试ETF", "510300", "4.00", "3.95", "3.98", "1000"
+        parts[9], parts[10] = "4.00", "200"
+        parts[19], parts[20] = "0.00", "0"
+        parts[30] = "20261224145900"
+        parts[33], parts[34], parts[35] = "4.02", "3.96", "4.00/1000/400000"
+        rec = _parse_qq_quote_line("sh510300", "~".join(parts), {"sh510300": "510300.SH"})
+        assert rec is not None
+        self.assertEqual(rec["bids"], [[4.0, 200]])
+        self.assertEqual(rec["asks"], [[0.0, 0]])
+        with patch.object(http_sources, "fetch_qq_quotes_batch", new=AsyncMock(return_value=[rec])):
+            rows = await router_service.handle_depth5({"symbols": ["510300.SH"]})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["timestamp"], _parse_qq_timestamp("20261224145900"))
+        self.assertEqual(rows[0]["asks"], [[0.0, 0]])
+        self.assertEqual(rows[0]["bids"], [[4.0, 200]])
+
+    async def test_49_handle_full_minute_cold_start_never_returns_partial_or_yesterday_for_today(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            st.write_day_1m("2026-12-23", _make_sample_bars("2026-12-23", ["000001.SZ", "600519.SH"]), finalize=True, auto_prune=False)
+            now_mid = datetime(2026, 12, 24, 14, 0)
+            bulk_syms = [f"{i:06d}.SZ" for i in range(10)]
+            with (
+                patch("app.router_service.storage", st),
+                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service.aggregator.has_intraday_coverage", return_value=False),
+                patch("app.router_service.aggregator.has_memory_coverage", return_value=False),
+                patch("app.router_service.aggregator.get_today_bars", return_value=_make_sample_bars("2026-12-24", ["000001.SZ"])),
+            ):
+                mock_dt.now.return_value = now_mid.replace(tzinfo=_BJ)
+                mock_dt.strptime = datetime.strptime
+                mock_dt.fromtimestamp = datetime.fromtimestamp
+                rows = await router_service.handle_full_minute({"symbols": bulk_syms})
+            self.assertEqual(rows, [])
+
+    def test_50_cumulative_volume_regression_and_nan_safe_float(self) -> None:
+        from starlette.responses import JSONResponse
+        from app.providers.http_sources import _safe_float
+
+        agg = IntradayAggregator()
+
+        def _tick(hh: int, mm: int, ss: int, vol: float) -> None:
+            t = datetime(2026, 12, 24, hh, mm, ss)
+            ms = int(t.replace(tzinfo=_BJ).timestamp() * 1000)
+            with patch("app.aggregator._bj_now", return_value=t), patch("app.aggregator.time.time", return_value=ms / 1000.0):
+                agg.ingest_quotes([{"symbol": "000001.SZ", "last_price": 10.0, "volume": vol, "amount": vol * 1000.0, "timestamp": ms}])
+
+        _tick(9, 40, 0, 1000.0)
+        _tick(9, 40, 10, 1010.0)
+        _tick(9, 40, 20, 990.0)
+        _tick(9, 40, 30, 1020.0)
+        total_vol = sum(b["volume"] for b in agg._bars["000001.SZ"].values())
+        self.assertEqual(total_vol, 20.0)
+
+        self.assertIsNone(_safe_float("nan"))
+        self.assertIsNone(_safe_float("inf"))
+        self.assertIsNone(_safe_float("-inf"))
+        self.assertEqual(_safe_float("12.34"), 12.34)
+        JSONResponse({"val": _safe_float("nan")})
+
+    def test_51_upsert_symbol_bars_raises_on_corrupt_existing_and_df_cache_checks_mtime(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            # 1) 损坏的按标的缓存文件不得被静默覆盖
+            sym_path = st._symbol_path("600519.SH", "stock", "5m")
+            sym_path.parent.mkdir(parents=True, exist_ok=True)
+            sym_path.write_bytes(b"CORRUPT-DATA")
+            with self.assertRaises(Exception):
+                st.upsert_symbol_bars("600519.SH", "stock", "5m", _make_sample_bars("2026-12-24", ["600519.SH"]))
+            self.assertEqual(sym_path.read_bytes(), b"CORRUPT-DATA")
+
+            # 2) _df_cache 必须校验 mtime，跨进程覆写后立即可见新数据
+            st.write_day_1m("2026-12-24", _make_sample_bars("2026-12-24", ["000001.SZ"]), finalize=True, auto_prune=False)
+            self.assertEqual(len(st.read_day_1m("2026-12-24")), 2)
+            time.sleep(0.02)
+            st_other = ParquetStorage(Path(tmp))
+            st_other.write_day_1m("2026-12-24", _make_sample_bars("2026-12-24", ["000001.SZ", "600519.SH"]), finalize=True, auto_prune=False)
+            self.assertEqual(len(st.read_day_1m("2026-12-24")), 4)
 
 
 if __name__ == "__main__":

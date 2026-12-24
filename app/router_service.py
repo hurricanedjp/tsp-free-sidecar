@@ -8,7 +8,6 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from app.aggregator import aggregator, is_intraday_session_active, is_trading_window
-from app.providers.baostock_client import baostock_client
 from app.providers.http_sources import http_sources
 from app.providers.qmt_bridge import qmt_bridge
 from app.storage import storage
@@ -161,25 +160,16 @@ async def _fetch_single_symbol_minute(
                     if pulled:
                         upstream_ok = True
         else:
-            pulled = await http_sources.fetch_sina_kline(norm_sym, freq=freq, datalen=1970)
+            pulled, sina_ok = await http_sources.fetch_sina_kline_result(norm_sym, freq=freq, datalen=1970)
+            upstream_ok = sina_ok
             if not pulled and not is_bulk:
-                pulled = await http_sources.fetch_eastmoney_kline(norm_sym, freq=freq, limit=1000)
+                pulled, em_ok = await http_sources.fetch_eastmoney_kline_result(norm_sym, freq=freq, limit=1000)
+                upstream_ok = upstream_ok and em_ok
             if not pulled:
-                pulled = await http_sources.fetch_qq_mkline(norm_sym, freq=freq, count=640)
-
-            earliest_pulled = pulled[0]["datetime"] if pulled else req_end_s
-            if asset_type in ("stock", "index") and req_start_s[:10] < earliest_pulled[:10]:
-                bs_end_dt = datetime.strptime(earliest_pulled[:10], "%Y-%m-%d")
-                bs_bars = await asyncio.to_thread(
-                    baostock_client.fetch_bars,
-                    norm_sym,
-                    asset_type,
-                    freq,
-                    eff_start,
-                    bs_end_dt,
-                )
-                if bs_bars:
-                    pulled = bs_bars + pulled
+                pulled, qq_ok = await http_sources.fetch_qq_mkline_result(norm_sym, freq=freq, count=640)
+                upstream_ok = qq_ok if pulled else (upstream_ok and qq_ok)
+            if pulled:
+                upstream_ok = True
 
     # 4. 合并当日内存聚合 bar（仅补齐外网尚未落出的最新分钟，避免用 8s 快照覆盖精确分时）
     if freq == "1m" and req_end_s[:10] >= today_str:
@@ -365,29 +355,39 @@ async def handle_full_minute(payload: dict) -> list[dict]:
 
     now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
     today_str = now_bj.strftime("%Y-%m-%d")
+    start_dt = parse_dt_param(payload.get("start_time"))
+    end_dt = parse_dt_param(payload.get("end_time"))
+    req_day = start_dt.strftime("%Y-%m-%d") if start_dt else today_str
+    req_start_s = start_dt.strftime("%Y-%m-%d %H:%M:%S") if start_dt else f"{req_day} 00:00:00"
+    req_end_s = end_dt.strftime("%Y-%m-%d %H:%M:%S") if end_dt else f"{req_day} 23:59:59"
 
     need_full_hit = 0 < len(norm_syms) <= 5
-    if not (need_full_hit and not aggregator.has_intraday_coverage(today_str, now_bj)):
-        bars = aggregator.get_today_bars(norm_syms or None)
-        if bars and (not need_full_hit or all(s in {r["symbol"] for r in bars} for s in norm_syms)):
-            return bars
 
-    target_day = today_str if storage.is_day_finalized(today_str) else storage.latest_day_str()
-    if target_day:
-        need_full_hit = 0 < len(norm_syms) <= 5
-        mem_rows = aggregator.get_day_bars(target_day, norm_syms or None)
-        if mem_rows and (not need_full_hit or all(s in {r["symbol"] for r in mem_rows} for s in norm_syms)):
-            return mem_rows
-        rows = storage.read_day_1m(target_day, norm_syms or None)
+    if req_day == today_str:
+        if aggregator.has_intraday_coverage(today_str, now_bj) or aggregator.has_memory_coverage(today_str):
+            bars = aggregator.get_today_bars(norm_syms or None, req_start_s, req_end_s)
+            if bars and (not need_full_hit or all(s in {r["symbol"] for r in bars} for s in norm_syms)):
+                return bars
+        if storage.is_day_finalized(today_str):
+            rows = await asyncio.to_thread(
+                storage.read_day_1m, today_str, norm_syms or None, req_start_s, req_end_s
+            )
+            if rows and (not need_full_hit or all(s in {r["symbol"] for r in rows} for s in norm_syms)):
+                return rows
+    elif storage.is_day_finalized(req_day):
+        rows = await asyncio.to_thread(
+            storage.read_day_1m, req_day, norm_syms or None, req_start_s, req_end_s
+        )
         if rows and (not need_full_hit or all(s in {r["symbol"] for r in rows} for s in norm_syms)):
             return rows
 
-    if norm_syms:
-        start_dt = datetime.strptime(f"{today_str} 00:00:00", "%Y-%m-%d %H:%M:%S")
-        end_dt = datetime.strptime(f"{today_str} 23:59:59", "%Y-%m-%d %H:%M:%S")
+    # 绝不回灌历史昨日数据冒充今日；大批量修复轮无今日完整数据时直接返回 [] 交由 TSP 空轮重试
+    if need_full_hit:
+        eff_start = start_dt or datetime.strptime(f"{req_day} 00:00:00", "%Y-%m-%d %H:%M:%S")
+        eff_end = end_dt or datetime.strptime(f"{req_day} 23:59:59", "%Y-%m-%d %H:%M:%S")
         asset_type = payload.get("asset_type")
         results = await asyncio.gather(*(
-            _fetch_single_symbol_minute(s, start_dt, end_dt, asset_type, "1m", is_bulk=len(norm_syms) > 5)
+            _fetch_single_symbol_minute(s, eff_start, eff_end, asset_type, "1m", is_bulk=False)
             for s in norm_syms
         ))
         out: list[dict] = []
@@ -434,6 +434,7 @@ async def handle_depth5(payload: dict) -> list[dict]:
             "symbol": q["symbol"],
             "asks": q.get("asks") or [],
             "bids": q.get("bids") or [],
+            **({"timestamp": q["timestamp"]} if q.get("timestamp") is not None else {}),
         }
         for q in quotes
     ]
@@ -478,10 +479,11 @@ async def handle_daily(payload: dict) -> list[dict]:
         return []
 
     recent_days = await http_sources.fetch_recent_trading_days()
-    latest_trade_date = recent_days[-1] if recent_days else None
+    cal_fresh = bool(recent_days) and not http_sources.cal_is_stale
+    latest_trade_date = recent_days[-1] if cal_fresh else None
 
-    # 1. 非交易窗口内请求最新交易日之后尚未开盘的空白日期，直接短路返回空（0 外网请求）
-    if latest_trade_date and start_date > latest_trade_date and not is_intraday_session_active(now_bj):
+    # 1. 仅在交易日历新鲜时，非交易窗口内请求最新交易日之后的空白日期才短路返回空
+    if cal_fresh and latest_trade_date and start_date > latest_trade_date and not is_intraday_session_active(now_bj):
         return []
 
     # 2. 最新交易日极速快照通道（覆盖当日盘后、隔天凌晨 [昨, 今]、周末、节假日补同步）
@@ -541,9 +543,7 @@ async def handle_daily(payload: dict) -> list[dict]:
         if quotes:
             logger.warning("快照日 K 有效标的数量不足 (%d < %d), 跳过快照快路径", valid_snap_cnt, _MIN_DAILY_SNAPSHOT_VALID)
 
-    # 3. 历史多日或非今日日期: 并发拉取腾讯不复权日 K；批量跳过单线程 Baostock 并启用安全负缓存
-    asset_type_hint = payload.get("asset_type")
-    is_bulk = len(norm_syms) > 5
+    # 3. 历史多日或非今日日期: 并发拉取腾讯不复权日 K 并启用安全负缓存（已下线 Baostock）
     neg_freq = f"daily:{start_date}:{end_date}"
 
     async def _pull_one(sym: str) -> list[dict]:
@@ -551,11 +551,6 @@ async def handle_daily(payload: dict) -> list[dict]:
             return []
         async with _HTTP_SEMAPHORE:
             rows, ok = await http_sources.fetch_qq_daily_result(sym, start_date, end_date)
-            if not rows and not is_bulk:
-                atype = registry.infer_asset_type(sym, asset_type_hint)
-                rows = await asyncio.to_thread(baostock_client.fetch_daily, sym, atype, start_date, end_date)
-                if rows:
-                    ok = True
             if not rows and ok:
                 _mark_neg_cached(sym, neg_freq, today_str)
             return rows

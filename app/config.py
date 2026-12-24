@@ -14,7 +14,6 @@ class Settings:
     full_minute_retention_days: int = int(os.getenv("FULL_MINUTE_RETENTION_DAYS", "7"))
     aggregator_interval_sec: int = int(os.getenv("AGGREGATOR_INTERVAL_SEC", "10"))
     qmt_bridge_url: str = os.getenv("QMT_BRIDGE_URL", "").strip().rstrip("/")
-    enable_baostock: bool = os.getenv("ENABLE_BAOSTOCK", "true").lower() in ("1", "true", "yes")
     httpx_log_level: str = os.getenv("HTTPX_LOG_LEVEL", "WARNING").strip().upper()
 
 

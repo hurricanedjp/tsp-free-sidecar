@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import polars as pl
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+_DATE_PARQUET_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.parquet$")
 
 
 def normalize_symbol(symbol: str) -> str:
@@ -58,14 +60,6 @@ def to_tencent(symbol: str) -> str | None:
     code, exch = parse_symbol(symbol)
     if exch in ("SH", "SZ", "BJ"):
         return f"{exch.lower()}{code}"
-    return None
-
-
-def to_baostock(symbol: str) -> str | None:
-    """转为 Baostock 代码：sh.600519 / sz.000001（不支持北交所与 ETF）。"""
-    code, exch = parse_symbol(symbol)
-    if exch in ("SH", "SZ"):
-        return f"{exch.lower()}.{code}"
     return None
 
 
@@ -135,7 +129,8 @@ class InstrumentRegistry:
             candidates.extend(sorted(kline_daily_dir.glob("date=*/part.parquet"), reverse=True)[:3])
         cache_1m_dir = self._cache_dir / "parquet" / "1m"
         if cache_1m_dir.exists():
-            candidates.extend(sorted(cache_1m_dir.glob("*.parquet"), reverse=True)[:2])
+            daily_files = [p for p in cache_1m_dir.glob("*.parquet") if _DATE_PARQUET_RE.match(p.name)]
+            candidates.extend(sorted(daily_files, reverse=True)[:2])
         kline_min_dir = self._dir / "kline_minute"
         if kline_min_dir.exists():
             candidates.extend(sorted(kline_min_dir.glob("date=*/part.parquet"), reverse=True)[:5])

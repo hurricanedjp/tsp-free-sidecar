@@ -1,3 +1,4 @@
+.tsp_api_token
 cache/
 __pycache__/
 *.pyc

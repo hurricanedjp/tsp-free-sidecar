@@ -17,8 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.aggregator import _bj_now, check_day_1m_completeness, finalizable_trading_days  # noqa: E402
-from app.providers.baostock_client import baostock_client  # noqa: E402
+from app.aggregator import _bj_now, aggregator, finalizable_trading_days  # noqa: E402
 from app.providers.http_sources import http_sources  # noqa: E402
 from app.storage import storage  # noqa: E402
 from app.symbols import registry  # noqa: E402
@@ -45,58 +44,38 @@ async def run_backfill(
     t0 = time.perf_counter()
 
     if freq == "1m":
-        day_buckets: dict[str, list[dict]] = defaultdict(list)
+        if limit == 0:
+            # 复用分批流式 Polars 校准逻辑（避免整表 dict 内存爆炸与逻辑分叉）
+            res = await aggregator.reconcile_with_tencent(days=days, auto_prune=False, force=force)
+            logger.info("1m 全市场补齐结果: %s", res)
+        else:
+            day_buckets: dict[str, list[dict]] = defaultdict(list)
 
-        async def _pull_1m(sym: str) -> list[dict]:
-            async with sem:
-                return await http_sources.fetch_qq_5d_1m(sym)
+            async def _pull_1m(sym: str) -> list[dict]:
+                async with sem:
+                    return await http_sources.fetch_qq_5d_1m(sym)
 
-        results = await asyncio.gather(*(_pull_1m(s) for s in symbols))
-        for bars in results:
-            for b in bars:
-                day_buckets[b["datetime"][:10]].append(b)
+            results = await asyncio.gather(*(_pull_1m(s) for s in symbols))
+            for bars in results:
+                for b in bars:
+                    day_buckets[b["datetime"][:10]].append(b)
 
-        recent_days = sorted(day_buckets.keys())[-max(1, min(days, 5)) :]
-        target_days = finalizable_trading_days(recent_days, _bj_now())
-        if limit > 0:
-            logger.warning("传入 --limit=%d 测试模式，跳过日分区封账以免污染全市场清单", limit)
-        for day_str in target_days:
-            bars = day_buckets[day_str]
-            if limit > 0:
-                cnt = storage.write_day_1m(day_str, bars, finalize=False, auto_prune=False)
-                logger.info("测试写入未封账日分区 %s: %d 行", day_str, cnt)
-                continue
-            if not force and storage.is_day_finalized(day_str):
-                logger.info("跳过已封账日分区: %s", day_str)
-                continue
-            ok, meta = check_day_1m_completeness(day_str, bars)
-            if not ok:
-                logger.warning(
-                    "补齐数据完整度不足，拒绝封账 %s (symbols=%d, rows=%d, full=%d, ratio=%.2f%%, max_dt=%s)",
-                    day_str,
-                    meta["symbols"],
-                    meta["rows"],
-                    meta["full_symbols"],
-                    meta["full_ratio"] * 100.0,
-                    meta["max_dt"],
-                )
-                continue
-            cnt = storage.write_day_1m(day_str, bars, finalize=True, auto_prune=False)
-            logger.info("写入历史日分区 %s: %d 行", day_str, cnt)
+            recent_days = sorted(day_buckets.keys())[-max(1, min(days, 5)) :]
+            target_days = finalizable_trading_days(recent_days, _bj_now())
+            logger.warning("传入 --limit=%d 测试模式，仅写入隔离文件 *.limit_test.part，绝不触碰正式日分区", limit)
+            for day_str in target_days:
+                bars = day_buckets[day_str]
+                df = storage._bars_to_df(bars)
+                if df.is_empty():
+                    continue
+                out_path = storage._daily_dir / f"{day_str}.limit_test.part"
+                df.write_parquet(out_path, compression="zstd")
+                logger.info("测试写入隔离文件 %s: %d 行", out_path.name, df.height)
     else:
-        end_dt = datetime.now()
-        start_dt = end_dt - timedelta(days=days)
-
         async def _pull_multi(sym: str) -> None:
             atype = registry.infer_asset_type(sym)
             async with sem:
                 bars = await http_sources.fetch_sina_kline(sym, freq=freq, datalen=1970)
-            earliest = bars[0]["datetime"] if bars else end_dt.strftime("%Y-%m-%d")
-            if atype in ("stock", "index") and start_dt.strftime("%Y-%m-%d") < earliest[:10]:
-                bs_end = datetime.strptime(earliest[:10], "%Y-%m-%d")
-                bs_bars = await asyncio.to_thread(baostock_client.fetch_bars, sym, atype, freq, start_dt, bs_end)
-                if bs_bars:
-                    bars = bs_bars + bars
             if bars:
                 storage.upsert_symbol_bars(sym, atype, freq, bars)
 

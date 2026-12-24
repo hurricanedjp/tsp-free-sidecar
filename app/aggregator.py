@@ -25,11 +25,16 @@ _MIN_FINALIZE_SYMBOLS = 4000
 _MIN_FINALIZE_ROWS = 800_000
 _MIN_BARS_PER_FULL_SYMBOL = 235
 _MIN_FULL_SYMBOL_RATIO = 0.95
+_MIN_CLOSE_BAR_RATIO = 0.95
+_MIN_BASELINE_COVERAGE_RATIO = 0.98
+_MIN_REGISTRY_COVERAGE_RATIO = 0.90
 _MIN_FULL_QUOTES_COUNT = 3000
 _MIN_FINALIZE_SH = 1000
 _MIN_FINALIZE_SZ = 1000
 _MIN_FINALIZE_BJ = 100
 _RECONCILE_CHUNK_SIZE = 400
+_RECONCILE_EMPTY_SKIP_TTL_SEC = 3 * 86400.0
+_RECONCILE_EMPTY_STREAK_TO_SKIP = 2
 
 
 def _trim_malloc() -> None:
@@ -87,18 +92,24 @@ def finalizable_trading_days(recent_days: list[str], now: datetime) -> list[str]
 
 
 def check_day_1m_completeness(day_str: str, day_bars: list[dict] | pl.DataFrame) -> tuple[bool, dict]:
-    """校验单日全市场 1m 数据是否达到封账标准（标的数、总行数、每股满根率、三市场下限、收盘 15:00 硬锚）。"""
+    """校验单日全市场 1m 数据是否达到封账标准（标的数、总行数、每股满根率、三市场下限、收盘 15:00 占比）。"""
+    close_anchor = f"{day_str} 15:00:00"
     if isinstance(day_bars, pl.DataFrame):
         row_cnt = day_bars.height
         if row_cnt == 0:
             unique_syms = 0
             full_syms = 0
+            close_syms = 0
             sh_syms = sz_syms = bj_syms = 0
             max_dt = ""
         else:
-            per_sym_df = day_bars.group_by("symbol").agg(pl.len().alias("cnt"))
+            per_sym_df = day_bars.group_by("symbol").agg([
+                pl.len().alias("cnt"),
+                (pl.col("datetime").max() >= close_anchor).alias("has_close"),
+            ])
             unique_syms = per_sym_df.height
             full_syms = per_sym_df.filter(pl.col("cnt") >= _MIN_BARS_PER_FULL_SYMBOL).height
+            close_syms = per_sym_df.filter(pl.col("has_close")).height
             sh_syms = per_sym_df.filter(pl.col("symbol").str.ends_with(".SH")).height
             sz_syms = per_sym_df.filter(pl.col("symbol").str.ends_with(".SZ")).height
             bj_syms = per_sym_df.filter(pl.col("symbol").str.ends_with(".BJ")).height
@@ -106,23 +117,28 @@ def check_day_1m_completeness(day_str: str, day_bars: list[dict] | pl.DataFrame)
             max_dt = str(max_dt_val) if max_dt_val is not None else ""
     else:
         per_sym: dict[str, int] = defaultdict(int)
+        sym_max_dt: dict[str, str] = {}
         max_dt = ""
         for b in day_bars:
             sym = b.get("symbol")
             dt_s = b.get("datetime") or ""
             if sym:
                 per_sym[sym] += 1
+                if dt_s > sym_max_dt.get(sym, ""):
+                    sym_max_dt[sym] = dt_s
             if dt_s > max_dt:
                 max_dt = dt_s
         unique_syms = len(per_sym)
         row_cnt = len(day_bars)
         full_syms = sum(1 for c in per_sym.values() if c >= _MIN_BARS_PER_FULL_SYMBOL)
+        close_syms = sum(1 for mdt in sym_max_dt.values() if mdt >= close_anchor)
         sh_syms = sum(1 for s in per_sym if s.endswith(".SH"))
         sz_syms = sum(1 for s in per_sym if s.endswith(".SZ"))
         bj_syms = sum(1 for s in per_sym if s.endswith(".BJ"))
 
     full_ratio = (full_syms / unique_syms) if unique_syms else 0.0
-    has_close_bar = max_dt >= f"{day_str} 15:00:00"
+    close_ratio = (close_syms / unique_syms) if unique_syms else 0.0
+    has_close_bar = close_ratio >= _MIN_CLOSE_BAR_RATIO
     ok = (
         unique_syms >= _MIN_FINALIZE_SYMBOLS
         and row_cnt >= _MIN_FINALIZE_ROWS
@@ -138,25 +154,71 @@ def check_day_1m_completeness(day_str: str, day_bars: list[dict] | pl.DataFrame)
         "rows": row_cnt,
         "full_symbols": full_syms,
         "full_ratio": round(full_ratio, 4),
+        "close_symbols": close_syms,
+        "close_ratio": round(close_ratio, 4),
         "exchanges": {"SH": sh_syms, "SZ": sz_syms, "BJ": bj_syms},
         "max_dt": max_dt,
         "has_close_bar": has_close_bar,
     }
 
 
-def is_day_partition_healthy(day_str: str) -> bool:
-    """校验已封账日分区是否存在且三市场唯一标的数均达标（防缺北交所的脏封账逃过自愈）。"""
+def _registry_exchange_counts() -> dict[str, int]:
+    all_syms = registry.all_symbols(include_etf=True, include_index=True)
+    counts = {"SH": 0, "SZ": 0, "BJ": 0, "total": len(all_syms)}
+    for s in all_syms:
+        if s.endswith(".SH"):
+            counts["SH"] += 1
+        elif s.endswith(".SZ"):
+            counts["SZ"] += 1
+        elif s.endswith(".BJ"):
+            counts["BJ"] += 1
+    return counts
+
+
+def is_day_partition_healthy(day_str: str, ref_counts: dict[str, int] | None = None, reg_counts: dict[str, int] | None = None) -> bool:
+    """校验已封账日分区是否存在且三市场达到绝对下限与动态相对基线（防缺 225 只指数/北交所漏自愈）。"""
     if not storage.is_day_finalized(day_str):
         return False
     counts = storage.day_exchange_counts(day_str)
     if not counts:
         return False
-    return (
+    if not (
         counts["total"] >= _MIN_FINALIZE_SYMBOLS
         and counts["SH"] >= _MIN_FINALIZE_SH
         and counts["SZ"] >= _MIN_FINALIZE_SZ
         and counts["BJ"] >= _MIN_FINALIZE_BJ
-    )
+    ):
+        return False
+    ref = ref_counts if ref_counts is not None else storage.reference_exchange_counts()
+    for k in ("total", "SH", "SZ", "BJ"):
+        base = ref.get(k, 0)
+        if base >= 100 and counts[k] < int(base * _MIN_BASELINE_COVERAGE_RATIO):
+            return False
+    reg = reg_counts if reg_counts is not None else _registry_exchange_counts()
+    for ex in ("SH", "SZ", "BJ"):
+        reg_cnt = reg.get(ex, 0)
+        if reg_cnt >= 100 and counts[ex] < int(reg_cnt * _MIN_REGISTRY_COVERAGE_RATIO):
+            return False
+    return True
+
+
+def partition_health_summary() -> dict:
+    """供 /health 汇报各日分区三市场标的数与健康状态。"""
+    ref = storage.reference_exchange_counts()
+    reg = _registry_exchange_counts()
+    days: dict[str, dict] = {}
+    for p in sorted(storage._daily_dir.glob("*.parquet")):
+        day_s = p.stem
+        if len(day_s) != 10:
+            continue
+        counts = storage.day_exchange_counts(day_s)
+        healthy = is_day_partition_healthy(day_s, ref_counts=ref, reg_counts=reg)
+        days[day_s] = {
+            "healthy": healthy,
+            "finalized": storage.is_day_finalized(day_s),
+            "counts": counts,
+        }
+    return {"reference_counts": ref, "days": days}
 
 
 def _minute_slot_from_ts(ts_ms: int, fallback_day: str) -> str | None:
@@ -197,6 +259,9 @@ class IntradayAggregator:
         self._task: asyncio.Task | None = None
         self._reconciling = False
         self._last_reconcile_attempt_ts: float = 0.0
+        self._reconcile_fail_streak: int = 0
+        self._reconcile_empty_streak: dict[str, int] = {}
+        self._reconcile_empty_skip_until: dict[str, float] = {}
 
     def _reset_if_new_day(self, day_str: str) -> None:
         if self._day != day_str:
@@ -291,9 +356,19 @@ class IntradayAggregator:
                     self._prev_cum[sym] = (cum_vol, cum_amt)
                     continue
                 prev_vol, prev_amt = self._prev_cum.get(sym, (0.0, 0.0))
-                delta_vol = max(0.0, cum_vol - prev_vol)
-                delta_amt = max(0.0, cum_amt - prev_amt)
-                self._prev_cum[sym] = (cum_vol, cum_amt)
+                if cum_vol >= prev_vol:
+                    delta_vol = cum_vol - prev_vol
+                    next_vol = cum_vol
+                else:
+                    delta_vol = 0.0
+                    next_vol = prev_vol
+                if cum_amt >= prev_amt:
+                    delta_amt = cum_amt - prev_amt
+                    next_amt = cum_amt
+                else:
+                    delta_amt = 0.0
+                    next_amt = prev_amt
+                self._prev_cum[sym] = (next_vol, next_amt)
 
                 sym_map = self._bars.get(sym)
                 if sym_map is None:
@@ -396,16 +471,28 @@ class IntradayAggregator:
         return quotes
 
     async def reconcile_with_tencent(self, days: int = 5, auto_prune: bool = True, force: bool = False) -> dict:
-        """使用腾讯 5 日 1m 接口分批流式校准/自愈最近 1~5 个已收盘交易日（含北交所）1m 分区。"""
+        """使用腾讯 5 日 1m 接口分批流式校准/按标的并集自愈最近 1~5 个已收盘交易日（含北交所）1m 分区。"""
         if self._reconciling:
             return {"status": "already_running"}
         self._reconciling = True
         t0 = time.perf_counter()
         try:
-            symbols = registry.all_symbols(include_etf=True, include_index=True)
+            # 前置校验 finalized_days.json 可读性：若损坏直接 0 请求熔断
+            storage.ensure_finalized_readable()
+
+            raw_symbols = registry.all_symbols(include_etf=True, include_index=True)
+            now_ts = time.time()
+            if force:
+                symbols = raw_symbols
+            else:
+                symbols = [s for s in raw_symbols if self._reconcile_empty_skip_until.get(s, 0.0) <= now_ts]
+            skipped_empty_syms = len(raw_symbols) - len(symbols)
+
             bj_symbols_total = sum(1 for s in symbols if s.endswith(".BJ"))
             ndays = max(1, min(days, 5))
             today_start = _bj_now().strftime("%Y-%m-%d")
+            ref_counts = storage.reference_exchange_counts()
+            reg_counts = _registry_exchange_counts()
             keep_day_cache: dict[str, bool] = {}
 
             def _should_keep_day(day_s: str) -> bool:
@@ -415,7 +502,7 @@ class IntradayAggregator:
                 if force or day_s == today_start:
                     keep = True
                 else:
-                    keep = not is_day_partition_healthy(day_s)
+                    keep = not is_day_partition_healthy(day_s, ref_counts=ref_counts, reg_counts=reg_counts)
                 keep_day_cache[day_s] = keep
                 return keep
 
@@ -431,13 +518,23 @@ class IntradayAggregator:
             bj_rows_cnt = 0
             chunk_size = max(1, _RECONCILE_CHUNK_SIZE)
 
+            def _convert_chunk(buckets: dict[str, list[dict]]) -> dict[str, pl.DataFrame]:
+                return {d: storage._bars_to_df(b) for d, b in buckets.items() if b}
+
             for idx in range(0, len(symbols), chunk_size):
                 chunk_syms = symbols[idx : idx + chunk_size]
                 chunk_results = await asyncio.gather(*(_pull_qq(s) for s in chunk_syms))
                 chunk_buckets: dict[str, list[dict]] = defaultdict(list)
                 for sym, bars in chunk_results:
                     if not bars:
+                        if not force:
+                            streak = self._reconcile_empty_streak.get(sym, 0) + 1
+                            self._reconcile_empty_streak[sym] = streak
+                            if streak >= _RECONCILE_EMPTY_STREAK_TO_SKIP:
+                                self._reconcile_empty_skip_until[sym] = now_ts + _RECONCILE_EMPTY_SKIP_TTL_SEC
                         continue
+                    self._reconcile_empty_streak.pop(sym, None)
+                    self._reconcile_empty_skip_until.pop(sym, None)
                     if sym.endswith(".BJ"):
                         bj_syms_ok += 1
                         bj_rows_cnt += len(bars)
@@ -447,9 +544,10 @@ class IntradayAggregator:
                         if _should_keep_day(day_s):
                             chunk_buckets[day_s].append(b)
                 del chunk_results
-                for day_s, d_bars in chunk_buckets.items():
-                    if d_bars:
-                        day_frames[day_s].append(storage._bars_to_df(d_bars))
+                if chunk_buckets:
+                    converted = await asyncio.to_thread(_convert_chunk, chunk_buckets)
+                    for day_s, frame in converted.items():
+                        day_frames[day_s].append(frame)
                 chunk_buckets.clear()
 
             now = _bj_now()
@@ -460,36 +558,50 @@ class IntradayAggregator:
             for stale_day in [d for d in day_frames if d not in target_set]:
                 day_frames.pop(stale_day, None)
 
+            def _merge_check_write(day_s: str, frames_list: list[pl.DataFrame]) -> tuple[bool, int, dict]:
+                combined = frames_list[0] if len(frames_list) == 1 else pl.concat(frames_list, how="vertical")
+                new_df = storage._bars_to_df(combined)
+                del combined
+                old_df = storage.read_day_df_raw(day_s)
+                if old_df is not None and not old_df.is_empty():
+                    merged_df = storage._bars_to_df(pl.concat([old_df, new_df], how="vertical_relaxed"))
+                    del old_df
+                else:
+                    merged_df = new_df
+                del new_df
+                ok_flag, meta_info = check_day_1m_completeness(day_s, merged_df)
+                if not ok_flag:
+                    return False, 0, meta_info
+                written_cnt = storage.write_day_1m(
+                    day_s, merged_df, finalize=True, auto_prune=auto_prune, merge_existing=False
+                )
+                return True, written_cnt, meta_info
+
             written_summary: dict[str, int] = {}
             skipped_incomplete: dict[str, tuple[int, int]] = {}
             for day_str in target_days:
-                if not force and is_day_partition_healthy(day_str) and day_str != today_str:
+                if not force and is_day_partition_healthy(day_str, ref_counts=ref_counts, reg_counts=reg_counts) and day_str != today_str:
                     day_frames.pop(day_str, None)
                     continue
                 frames = day_frames.pop(day_str, None)
                 if not frames:
                     continue
-                combined = frames[0] if len(frames) == 1 else pl.concat(frames, how="vertical")
+                ok, cnt, meta = await asyncio.to_thread(_merge_check_write, day_str, frames)
                 del frames
-                day_df = storage._bars_to_df(combined)
-                del combined
-                ok, meta = check_day_1m_completeness(day_str, day_df)
                 if not ok:
                     logger.warning(
-                        "校准数据完整度不足，拒绝封账 %s (symbols=%d, rows=%d, full=%d, ratio=%.2f%%, exchanges=%s, max_dt=%s)",
+                        "校准数据完整度不足，拒绝封账 %s (symbols=%d, rows=%d, full=%d, ratio=%.2f%%, close=%.2f%%, exchanges=%s, max_dt=%s)",
                         day_str,
                         meta["symbols"],
                         meta["rows"],
                         meta["full_symbols"],
                         meta["full_ratio"] * 100.0,
+                        meta.get("close_ratio", 0.0) * 100.0,
                         meta.get("exchanges"),
                         meta["max_dt"],
                     )
                     skipped_incomplete[day_str] = (meta["symbols"], meta["rows"])
-                    del day_df
                     continue
-                cnt = storage.write_day_1m(day_str, day_df, finalize=True, auto_prune=auto_prune)
-                del day_df
                 written_summary[day_str] = cnt
 
             day_frames.clear()
@@ -497,8 +609,8 @@ class IntradayAggregator:
 
             elapsed = round(time.perf_counter() - t0, 1)
             logger.info(
-                "全市场 1m 校准完成: written=%s, skipped=%s, bj_syms=%d/%d, bj_rows=%d, elapsed=%.1fs",
-                written_summary, skipped_incomplete, bj_syms_ok, bj_symbols_total, bj_rows_cnt, elapsed,
+                "全市场 1m 校准完成: written=%s, skipped=%s, bj_syms=%d/%d, bj_rows=%d, skipped_empty_syms=%d, elapsed=%.1fs",
+                written_summary, skipped_incomplete, bj_syms_ok, bj_symbols_total, bj_rows_cnt, skipped_empty_syms, elapsed,
             )
             return {
                 "status": "ok",
@@ -507,6 +619,7 @@ class IntradayAggregator:
                 "bj_symbols_ok": bj_syms_ok,
                 "bj_symbols_total": bj_symbols_total,
                 "bj_rows": bj_rows_cnt,
+                "skipped_empty_syms": skipped_empty_syms,
                 "elapsed_sec": elapsed,
             }
         finally:
@@ -524,6 +637,13 @@ class IntradayAggregator:
             now = _bj_now()
             try:
                 if is_trading_window(now):
+                    hhmm = now.hour * 100 + now.minute
+                    today_str = now.strftime("%Y-%m-%d")
+                    if hhmm >= 935:
+                        cal_days = await http_sources.fetch_recent_trading_days()
+                        if cal_days and not http_sources.cal_is_stale and today_str not in cal_days:
+                            await asyncio.sleep(60)
+                            continue
                     await self.refresh_full_quotes_once()
                     await asyncio.sleep(settings.aggregator_interval_sec)
                     continue
@@ -535,13 +655,27 @@ class IntradayAggregator:
                 recent_days = await http_sources.fetch_recent_trading_days()
                 closed = finalizable_trading_days(recent_days, now)
                 if closed:
-                    missing = [d for d in closed[-min(5, settings.full_minute_retention_days or 5) :] if not is_day_partition_healthy(d)]
-                    if missing and (time.time() - self._last_reconcile_attempt_ts) >= 300.0:
+                    ref_counts = storage.reference_exchange_counts()
+                    reg_counts = _registry_exchange_counts()
+                    missing = [
+                        d for d in closed[-min(5, settings.full_minute_retention_days or 5) :]
+                        if not is_day_partition_healthy(d, ref_counts=ref_counts, reg_counts=reg_counts)
+                    ]
+                    backoff_sec = min(3600.0, 300.0 * (2 ** min(self._reconcile_fail_streak, 4)))
+                    if missing and (time.time() - self._last_reconcile_attempt_ts) >= backoff_sec:
                         self._last_reconcile_attempt_ts = time.time()
                         reconcile_days = min(5, settings.full_minute_retention_days or 5)
-                        await self.reconcile_with_tencent(days=reconcile_days)
+                        res = await self.reconcile_with_tencent(days=reconcile_days)
+                        if res.get("skipped") and not res.get("written"):
+                            self._reconcile_fail_streak += 1
+                        else:
+                            self._reconcile_fail_streak = 0
+                    elif not missing:
+                        self._reconcile_fail_streak = 0
             except Exception as exc:  # noqa: BLE001
-                logger.warning("后台聚合循环异常: %s", exc)
+                self._reconcile_fail_streak += 1
+                self._last_reconcile_attempt_ts = time.time()
+                logger.warning("后台聚合循环异常 (streak=%d): %s", self._reconcile_fail_streak, exc)
             await asyncio.sleep(20)
 
     def start(self) -> None:

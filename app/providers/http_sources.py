@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import re
 import time
 from datetime import datetime, timedelta
@@ -54,9 +55,10 @@ def _safe_float(val: object) -> float | None:
     if val is None or val == "":
         return None
     try:
-        return float(val)
+        f = float(val)
     except (TypeError, ValueError):
         return None
+    return f if math.isfinite(f) else None
 
 
 def _parse_qq_timestamp(raw: str) -> int | None:
@@ -106,17 +108,19 @@ def _parse_qq_quote_line(tc_code: str, payload: str, sym_map: dict[str, str]) ->
         if len(raw_dt_str) >= 8 and raw_dt_str[:8].isdigit()
         else None
     )
-    ts_ms = _parse_qq_timestamp(parts[30]) or int(datetime.now().timestamp() * 1000)
+    ts_ms = _parse_qq_timestamp(parts[30])
 
     bids: list[list[float | int]] = []
     asks: list[list[float | int]] = []
     for i in range(5):
         bp = _safe_float(parts[9 + i * 2])
         bv = _safe_float(parts[10 + i * 2])
-        bids.append([bp if bp is not None else 0.0, int(bv) if bv is not None else 0])
+        if bp is not None and bv is not None and bp >= 0 and bv >= 0:
+            bids.append([bp, int(bv)])
         ap = _safe_float(parts[19 + i * 2])
         av = _safe_float(parts[20 + i * 2])
-        asks.append([ap if ap is not None else 0.0, int(av) if av is not None else 0])
+        if ap is not None and av is not None and ap >= 0 and av >= 0:
+            asks.append([ap, int(av)])
 
     return {
         "symbol": sym,
@@ -209,16 +213,22 @@ class HttpSourcesClient:
         self._cal_ts: float = 0.0
         self._cal_bj_date: str = ""
         self._cal_bj_hhmm: int = 0
+        self._cal_stale: bool = False
+        self._cal_last_fail_ts: float = 0.0
+
+    @property
+    def cal_is_stale(self) -> bool:
+        return self._cal_stale
 
     async def fetch_recent_trading_days(self, max_age_sec: float = 180.0) -> list[str]:
-        """基于上证指数近5日1m接口提取真实交易日列表（升序，天然免疫法定节假日）。"""
+        """基于上证指数近5日1m接口提取真实交易日列表（升序，失败标记 stale 并短退避）。"""
         now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
         bj_date = now_bj.strftime("%Y-%m-%d")
         bj_hhmm = now_bj.hour * 100 + now_bj.minute
         now_ts = time.time()
 
         def _is_cal_fresh() -> bool:
-            if not self._cal_days or (now_ts - self._cal_ts) > max_age_sec:
+            if not self._cal_days or self._cal_stale or (now_ts - self._cal_ts) > max_age_sec:
                 return False
             if self._cal_bj_date != bj_date:
                 return False
@@ -231,6 +241,9 @@ class HttpSourcesClient:
 
         if _is_cal_fresh():
             return list(self._cal_days)
+        if self._cal_last_fail_ts > 0 and (now_ts - self._cal_last_fail_ts) < 15.0:
+            self._cal_stale = True
+            return list(self._cal_days)
 
         async with self._cal_lock:
             now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
@@ -239,13 +252,22 @@ class HttpSourcesClient:
             now_ts = time.time()
             if _is_cal_fresh():
                 return list(self._cal_days)
+            if self._cal_last_fail_ts > 0 and (now_ts - self._cal_last_fail_ts) < 15.0:
+                self._cal_stale = True
+                return list(self._cal_days)
             bars = await self.fetch_qq_5d_1m("000001.SH")
             if bars:
                 days = sorted({b["datetime"][:10] for b in bars if b.get("datetime")})
-                self._cal_days = days
-                self._cal_ts = now_ts
-                self._cal_bj_date = bj_date
-                self._cal_bj_hhmm = bj_hhmm
+                if days:
+                    self._cal_days = days
+                    self._cal_ts = now_ts
+                    self._cal_bj_date = bj_date
+                    self._cal_bj_hhmm = bj_hhmm
+                    self._cal_stale = False
+                    self._cal_last_fail_ts = 0.0
+                    return list(self._cal_days)
+            self._cal_stale = True
+            self._cal_last_fail_ts = now_ts
             return list(self._cal_days)
 
     async def close(self) -> None:
@@ -321,6 +343,10 @@ class HttpSourcesClient:
                     logger.warning("腾讯 5 日 1m 接口失败 (%s): %s", symbol, exc)
                     return [], False
 
+        if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0"):
+            logger.warning("腾讯 5 日 1m 业务码异常 (%s): code=%r", symbol, payload.get("code") if isinstance(payload, dict) else None)
+            return [], False
+
         days = (((payload or {}).get("data") or {}).get(tc) or {}).get("data") or []
         norm_sym = normalize_symbol(symbol)
         bars: list[dict] = []
@@ -357,12 +383,12 @@ class HttpSourcesClient:
             node.get("data") or [],
         )
 
-    async def fetch_sina_kline(self, symbol: str, freq: str = "5m", datalen: int = 1970) -> list[dict]:
-        """新浪财经多周期分钟 K 主源（支持个股/ETF/指数，单次最多 1970 根）。"""
+    async def fetch_sina_kline_result(self, symbol: str, freq: str = "5m", datalen: int = 1970) -> tuple[list[dict], bool]:
+        """新浪财经多周期分钟 K 主源；返回 (bars, ok) 以区分网络失败与确认空数据。"""
         tc = to_tencent(symbol)
         scale = _SINA_SCALE_MAP.get(freq)
         if not tc or not scale:
-            return []
+            return [], True
         url = "https://quotes.sina.cn/cn/api/jsonp_v2.php/var=/CN_MarketDataService.getKLineData"
         params = {
             "symbol": tc,
@@ -374,14 +400,16 @@ class HttpSourcesClient:
             resp = await self._client.get(url, params=params)
             resp.raise_for_status()
             txt = resp.text
+            if txt.strip().lower() in ("null", "[]", "var=null;", "var=null"):
+                return [], True
             start_idx = txt.find("[")
             end_idx = txt.rfind("]")
             if start_idx == -1 or end_idx <= start_idx:
-                return []
+                return [], False
             rows = json.loads(txt[start_idx : end_idx + 1])
         except Exception as exc:  # noqa: BLE001
             logger.warning("新浪 %s 接口失败 (%s): %s", freq, symbol, exc)
-            return []
+            return [], False
 
         norm_sym = normalize_symbol(symbol)
         bars: list[dict] = []
@@ -407,14 +435,19 @@ class HttpSourcesClient:
                 "volume": round(vol_shares / 100.0, 2),  # 新浪为股 -> 转手
                 "amount": round(amt, 2) if amt is not None else None,
             })
+        return bars, True
+
+    async def fetch_sina_kline(self, symbol: str, freq: str = "5m", datalen: int = 1970) -> list[dict]:
+        """新浪财经多周期分钟 K 主源（支持个股/ETF/指数，单次最多 1970 根）。"""
+        bars, _ = await self.fetch_sina_kline_result(symbol, freq=freq, datalen=datalen)
         return bars
 
-    async def fetch_qq_mkline(self, symbol: str, freq: str = "5m", count: int = 640) -> list[dict]:
-        """腾讯多周期分钟 K 兜底接口（5m/15m/30m/60m，无精确成交额时 amount 置 None）。"""
+    async def fetch_qq_mkline_result(self, symbol: str, freq: str = "5m", count: int = 640) -> tuple[list[dict], bool]:
+        """腾讯多周期分钟 K 兜底接口；返回 (bars, ok) 以区分网络失败与确认空数据。"""
         tc = to_tencent(symbol)
         key = _QQ_MKLINE_MAP.get(freq)
         if not tc or not key:
-            return []
+            return [], True
         url = f"https://ifzq.gtimg.cn/appstock/app/kline/mkline?param={tc},{key},,{min(count, 640)}"
         try:
             resp = await self._client.get(url)
@@ -422,7 +455,11 @@ class HttpSourcesClient:
             payload = resp.json()
         except Exception as exc:  # noqa: BLE001
             logger.warning("腾讯 %s 接口失败 (%s): %s", freq, symbol, exc)
-            return []
+            return [], False
+
+        if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0"):
+            logger.warning("腾讯 %s 业务码异常 (%s): code=%r", freq, symbol, payload.get("code") if isinstance(payload, dict) else None)
+            return [], False
 
         rows = (((payload.get("data") or {}).get(tc) or {}).get(key)) or []
         norm_sym = normalize_symbol(symbol)
@@ -451,6 +488,11 @@ class HttpSourcesClient:
                 "volume": round(vol, 2),
                 "amount": None,  # 腾讯 mkline 不提供可靠成交额，按契约置 None 不伪造
             })
+        return bars, True
+
+    async def fetch_qq_mkline(self, symbol: str, freq: str = "5m", count: int = 640) -> list[dict]:
+        """腾讯多周期分钟 K 兜底接口（5m/15m/30m/60m，无精确成交额时 amount 置 None）。"""
+        bars, _ = await self.fetch_qq_mkline_result(symbol, freq=freq, count=count)
         return bars
 
     async def _get_eastmoney_json(self, url: str, params: dict) -> dict | None:
@@ -521,12 +563,12 @@ class HttpSourcesClient:
             })
         return bars
 
-    async def fetch_eastmoney_kline(self, symbol: str, freq: str = "5m", limit: int = 1000) -> list[dict]:
-        """东方财富不复权分钟 K 兜底（5m/15m/30m/60m）。"""
+    async def fetch_eastmoney_kline_result(self, symbol: str, freq: str = "5m", limit: int = 1000) -> tuple[list[dict], bool]:
+        """东方财富不复权分钟 K 兜底；返回 (bars, ok) 以区分网络失败与确认空数据。"""
         secid = to_eastmoney_secid(symbol)
         klt = _EM_KLT_MAP.get(freq)
         if not secid or not klt:
-            return []
+            return [], True
         url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
         params = {
             "secid": secid,
@@ -538,8 +580,10 @@ class HttpSourcesClient:
             "end": "20500101",
         }
         payload = await self._get_eastmoney_json(url, params)
-        if not payload:
-            return []
+        if not isinstance(payload, dict):
+            return [], False
+        if payload.get("rc") not in (None, 0, "0"):
+            return [], False
 
         klines = ((payload.get("data") or {}).get("klines")) or []
         norm_sym = normalize_symbol(symbol)
@@ -569,6 +613,11 @@ class HttpSourcesClient:
                 "volume": vol,
                 "amount": amt,
             })
+        return bars, True
+
+    async def fetch_eastmoney_kline(self, symbol: str, freq: str = "5m", limit: int = 1000) -> list[dict]:
+        """东方财富不复权分钟 K 兜底（5m/15m/30m/60m）。"""
+        bars, _ = await self.fetch_eastmoney_kline_result(symbol, freq=freq, limit=limit)
         return bars
 
     async def fetch_qq_daily_result(
@@ -608,6 +657,8 @@ class HttpSourcesClient:
                     resp = await self._client.get(url)
                     resp.raise_for_status()
                     payload = resp.json()
+                    if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0"):
+                        raise ValueError(f"腾讯日 K 业务码异常: {payload.get('code') if isinstance(payload, dict) else None}")
                     rows = ((payload.get("data") or {}).get(tc) or {}).get("day") or []
                     seg_ok = True
                     break
