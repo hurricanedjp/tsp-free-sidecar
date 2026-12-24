@@ -128,14 +128,12 @@ async def _fetch_single_symbol_minute(
     req_start_s = eff_start.strftime("%Y-%m-%d %H:%M:%S")
     req_end_s = eff_end.strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1. 当日 1m 快速路径（仅当内存从早盘起连续覆盖或已满日且确实命中该标的时秒返，防维表缺失/晚开机返回空）
     if freq == "1m" and req_start_s[:10] >= today_str:
         if aggregator.has_intraday_coverage(today_str, now_bj) or aggregator.has_memory_coverage(today_str):
             mem_bars = aggregator.get_today_bars([norm_sym], req_start_s, req_end_s)
             if mem_bars:
                 return mem_bars
 
-    # 2. 检查按标的 Parquet 缓存覆盖情况（盘后要求覆盖至 15:00:00，防误返回盘中半截快照）
     c_min, c_max, c_cnt = storage.symbol_range(norm_sym, asset_type, freq)
     after_close_or_finalized = (now_bj.hour > 15 or (now_bj.hour == 15 and now_bj.minute >= 5)) or aggregator.has_full_day_coverage(today_str)
     cache_covers_start = bool(c_min and c_min[:10] <= req_start_s[:10])
@@ -155,7 +153,6 @@ async def _fetch_single_symbol_minute(
     if _is_neg_cached(norm_sym, freq, today_str):
         return storage.read_symbol_bars(norm_sym, asset_type, freq, eff_start, eff_end)
 
-    # 3. 联网拉取
     pulled: list[dict] = []
     upstream_ok = True
     async with _HTTP_SEMAPHORE:
@@ -191,7 +188,7 @@ async def _fetch_single_symbol_minute(
             if pulled:
                 upstream_ok = True
 
-    # 4. 合并当日内存聚合 bar（仅补齐外网尚未落出的最新分钟，避免用 8s 快照覆盖精确分时）
+    # 仅补齐外网尚未落出的最新分钟，避免用快照覆盖精确分时
     if freq == "1m" and req_end_s[:10] >= today_str:
         mem_today = aggregator.get_today_bars([norm_sym])
         if mem_today:
@@ -350,7 +347,6 @@ async def handle_minute(payload: dict) -> list[dict]:
     req_end_s = eff_end.strftime("%Y-%m-%d %H:%M:%S")
     is_bulk = len(norm_syms) > 5
 
-    # 极速批量路径: 请求窗口内全部交易日均已由本地内存/封账日分区覆盖时，纯本地返回（0 联网、0 写盘）
     if freq == "1m":
         fast_rows = await _try_local_1m_fastpath(
             norm_syms, req_start_s, req_end_s, today_str, now_bj, is_bulk=is_bulk
@@ -505,11 +501,9 @@ async def handle_daily(payload: dict) -> list[dict]:
     if is_live_session and cal_fresh and hhmm_now >= 935 and today_str not in recent_days:
         is_live_session = False
 
-    # 1. 仅在交易日历新鲜时，非交易窗口内请求最新交易日之后的空白日期才短路返回空
     if cal_fresh and latest_trade_date and start_date > latest_trade_date and not is_live_session:
         return []
 
-    # 2. 最新交易日极速快照通道（覆盖当日盘后、隔天凌晨 [昨, 今]、周末、节假日补同步）
     snap_target = (
         today_str
         if (is_live_session and start_date == end_date == today_str)
@@ -566,7 +560,7 @@ async def handle_daily(payload: dict) -> list[dict]:
         if quotes:
             logger.warning("快照日 K 有效标的数量不足 (%d < %d), 跳过快照快路径", valid_snap_cnt, _MIN_DAILY_SNAPSHOT_VALID)
 
-    # 3. 历史多日或非今日日期: 并发拉取腾讯不复权日 K 并启用安全负缓存（已下线 Baostock）
+    # 历史多日或非今日日期: 并发拉取腾讯不复权日 K 并启用安全负缓存
     neg_freq = f"daily:{start_date}:{end_date}"
 
     async def _pull_one(sym: str) -> list[dict]:

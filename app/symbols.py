@@ -186,7 +186,6 @@ class InstrumentRegistry:
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("读取维表 %s 失败: %s", path, exc)
 
-            # 热更新防缩水保护: 按交易所拦截整板块骤降，以及整体股票 <70% 保护
             stocks = _merge_exchange_shrink(
                 stocks, self._stocks, "stock", min_old_count=50, exchanges=("SH", "SZ", "BJ")
             )

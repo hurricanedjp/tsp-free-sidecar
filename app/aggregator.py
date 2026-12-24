@@ -194,7 +194,7 @@ def is_day_partition_healthy(
     reg_counts: dict[str, int] | None = None,
     store=None,
 ) -> bool:
-    """校验已封账日分区是否存在且三市场达到绝对下限与动态相对基线（防缺 225 只指数/北交所漏自愈）。"""
+    """校验已封账日分区是否存在且三市场达到绝对下限与动态相对基线。"""
     st = store if store is not None else storage
     if not st.is_day_finalized(day_str):
         return False
@@ -472,7 +472,6 @@ class IntradayAggregator:
         self._reconciling = True
         t0 = time.perf_counter()
         try:
-            # 前置校验 finalized_days.json 可读性：若损坏直接 0 请求熔断
             storage.ensure_finalized_readable()
 
             today_start = _bj_now().strftime("%Y-%m-%d")

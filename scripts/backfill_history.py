@@ -44,7 +44,6 @@ async def run_backfill(
 
     if freq == "1m":
         if limit == 0:
-            # 复用分批流式 Polars 校准逻辑（避免整表 dict 内存爆炸与逻辑分叉）
             res = await aggregator.reconcile_with_tencent(days=days, auto_prune=False, force=force)
             logger.info("1m 全市场补齐结果: %s", res)
         else:
