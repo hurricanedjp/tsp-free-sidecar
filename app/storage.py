@@ -46,6 +46,7 @@ class ParquetStorage:
         self._finalized_cache: set[str] | None = None
         self._finalized_mtime_ns: int | None = None
         self._df_cache: dict[str, tuple[pl.DataFrame, float]] = {}
+        self._day_ex_counts_cache: dict[str, tuple[int, dict[str, int]]] = {}
         self._daily_dir.mkdir(parents=True, exist_ok=True)
         self._symbol_dir.mkdir(parents=True, exist_ok=True)
         self._meta_dir.mkdir(parents=True, exist_ok=True)
@@ -152,10 +153,15 @@ class ParquetStorage:
             self._save_finalized(days)
 
     @staticmethod
-    def _bars_to_df(bars: list[dict]) -> pl.DataFrame:
-        if not bars:
-            return pl.DataFrame(schema=_SCHEMA)
-        df = pl.DataFrame(bars, schema=_SCHEMA)
+    def _bars_to_df(bars: list[dict] | pl.DataFrame) -> pl.DataFrame:
+        if isinstance(bars, pl.DataFrame):
+            if bars.is_empty():
+                return pl.DataFrame(schema=_SCHEMA)
+            df = bars.select([pl.col(k).cast(v, strict=False) for k, v in _SCHEMA.items()])
+        else:
+            if not bars:
+                return pl.DataFrame(schema=_SCHEMA)
+            df = pl.DataFrame(bars, schema=_SCHEMA)
         return (
             df.filter(pl.col("symbol").is_not_null() & pl.col("datetime").is_not_null())
             .unique(subset=["symbol", "datetime"], keep="last")
@@ -169,7 +175,7 @@ class ParquetStorage:
         df.write_parquet(tmp, compression="zstd")
         os.replace(tmp, target)
 
-    def write_day_1m(self, day_str: str, bars: list[dict], finalize: bool = True, auto_prune: bool = True) -> int:
+    def write_day_1m(self, day_str: str, bars: list[dict] | pl.DataFrame, finalize: bool = True, auto_prune: bool = True) -> int:
         """原子覆盖当日全市场 1m 分区文件并可选封账。"""
         df = self._bars_to_df(bars)
         if df.is_empty():
@@ -179,12 +185,43 @@ class ParquetStorage:
             days = self._load_finalized(strict=True) if finalize else None
             self._write_atomic(df, target)
             self._df_cache.pop(day_str, None)
+            self._day_ex_counts_cache.pop(day_str, None)
             if finalize and days is not None:
                 days.add(day_str)
                 self._save_finalized(days)
         if auto_prune:
             self.prune_full_minute_partitions(settings.full_minute_retention_days)
         return df.height
+
+    def day_exchange_counts(self, day_str: str) -> dict[str, int] | None:
+        """仅读 symbol 单列统计指定日分区的三市场唯一标的数（按 mtime 缓存）。"""
+        target = self._daily_dir / f"{day_str}.parquet"
+        if not target.exists():
+            with self._lock:
+                self._day_ex_counts_cache.pop(day_str, None)
+            return None
+        try:
+            st_mtime_ns = target.stat().st_mtime_ns
+        except OSError as exc:
+            logger.warning("读取日分区 %s 元信息失败: %s", target, exc)
+            return None
+        with self._lock:
+            hit = self._day_ex_counts_cache.get(day_str)
+            if hit is not None and hit[0] == st_mtime_ns:
+                return dict(hit[1])
+        try:
+            syms = pl.read_parquet(target, columns=["symbol"]).unique()
+            total = syms.height
+            sh_cnt = syms.filter(pl.col("symbol").str.ends_with(".SH")).height
+            sz_cnt = syms.filter(pl.col("symbol").str.ends_with(".SZ")).height
+            bj_cnt = syms.filter(pl.col("symbol").str.ends_with(".BJ")).height
+            counts = {"SH": sh_cnt, "SZ": sz_cnt, "BJ": bj_cnt, "total": total}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("统计日分区 %s 三市场标的数失败: %s", target, exc)
+            return None
+        with self._lock:
+            self._day_ex_counts_cache[day_str] = (st_mtime_ns, counts)
+        return dict(counts)
 
     def read_day_1m(
         self,
@@ -237,6 +274,7 @@ class ParquetStorage:
                         day_key = m.group(1)
                         days.discard(day_key)
                         self._df_cache.pop(day_key, None)
+                        self._day_ex_counts_cache.pop(day_key, None)
                 except OSError as exc:
                     logger.warning("清理旧日分区 %s 失败: %s", f, exc)
             if removed:

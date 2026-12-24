@@ -1185,6 +1185,99 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock_batch.await_args.args[0], ["920978.BJ"])
         self.assertEqual({r["symbol"] for r in rows}, {"000001.SZ", "920978.BJ"})
 
+    def test_38_check_day_1m_completeness_dataframe_matches_dict_rules(self) -> None:
+        import polars as pl
+
+        bars_ok = _make_sample_bars("2026-12-23", ["600519.SH", "000001.SZ", "920220.BJ"])
+        df_ok = ParquetStorage._bars_to_df(bars_ok)
+        with (
+            patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 3),
+            patch("app.aggregator._MIN_FINALIZE_ROWS", 6),
+            patch("app.aggregator._MIN_BARS_PER_FULL_SYMBOL", 2),
+            patch("app.aggregator._MIN_FINALIZE_SH", 1),
+            patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+            patch("app.aggregator._MIN_FINALIZE_BJ", 1),
+        ):
+            ok_df, meta_df = check_day_1m_completeness("2026-12-23", df_ok)
+            ok_list, meta_list = check_day_1m_completeness("2026-12-23", bars_ok)
+            self.assertTrue(ok_df)
+            self.assertEqual(ok_df, ok_list)
+            self.assertEqual(meta_df, meta_list)
+
+            # 缺北交所必须被拒绝
+            df_no_bj = df_ok.filter(~pl.col("symbol").str.ends_with(".BJ"))
+            ok_nob, meta_nob = check_day_1m_completeness("2026-12-23", df_no_bj)
+            self.assertFalse(ok_nob)
+            self.assertEqual(meta_nob["exchanges"]["BJ"], 0)
+
+            # 早退（未到 15:00）必须被拒绝
+            df_early = df_ok.filter(pl.col("datetime") < "2026-12-23 15:00:00")
+            ok_early, meta_early = check_day_1m_completeness("2026-12-23", df_early)
+            self.assertFalse(ok_early)
+            self.assertFalse(meta_early["has_close_bar"])
+
+            # 空 DataFrame 必须被拒绝
+            ok_empty, meta_empty = check_day_1m_completeness("2026-12-23", pl.DataFrame())
+            self.assertFalse(ok_empty)
+            self.assertEqual(meta_empty["rows"], 0)
+
+    async def test_39_reconcile_skips_healthy_days_self_heals_missing_bj_and_trims_memory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            agg = IntradayAggregator()
+            syms = ["600519.SH", "000001.SZ", "920220.BJ"]
+
+            # Day 1 (12-22) 已健康封账（SH+SZ+BJ）；Day 2 (12-23) 虽已封账但缺 BJ（脏封账）
+            st.write_day_1m("2026-12-22", _make_sample_bars("2026-12-22", syms), finalize=True, auto_prune=False)
+            st.write_day_1m("2026-12-23", _make_sample_bars("2026-12-23", ["600519.SH", "000001.SZ"]), finalize=True, auto_prune=False)
+            day1_path = st._daily_dir / "2026-12-22.parquet"
+            day1_mtime_before = day1_path.stat().st_mtime_ns
+
+            async def _fake_qq(sym: str) -> list[dict]:
+                return _make_sample_bars("2026-12-22", [sym]) + _make_sample_bars("2026-12-23", [sym])
+
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator._RECONCILE_CHUNK_SIZE", 2),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 2),
+                patch("app.aggregator._MIN_FINALIZE_ROWS", 4),
+                patch("app.aggregator._MIN_BARS_PER_FULL_SYMBOL", 2),
+                patch("app.aggregator._MIN_FINALIZE_SH", 1),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 1),
+                patch("app.aggregator.registry.all_symbols", return_value=syms),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 10, 0)),
+                patch("app.aggregator._trim_malloc") as mock_trim,
+                patch.object(http_sources, "fetch_qq_5d_1m", new=AsyncMock(side_effect=_fake_qq)),
+            ):
+                res = await agg.reconcile_with_tencent(days=5, auto_prune=False, force=False)
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["written"], {"2026-12-23": 6})
+            self.assertEqual(day1_path.stat().st_mtime_ns, day1_mtime_before)
+            counts_23 = st.day_exchange_counts("2026-12-23")
+            self.assertEqual(counts_23, {"SH": 1, "SZ": 1, "BJ": 1, "total": 3})
+            self.assertGreaterEqual(mock_trim.call_count, 1)
+
+    def test_40_day_exchange_counts_cache_invalidates_on_write_and_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            self.assertIsNone(st.day_exchange_counts("2026-12-22"))
+
+            st.write_day_1m("2026-12-22", _make_sample_bars("2026-12-22", ["600519.SH", "000001.SZ"]), finalize=True, auto_prune=False)
+            self.assertEqual(st.day_exchange_counts("2026-12-22"), {"SH": 1, "SZ": 1, "BJ": 0, "total": 2})
+
+            # 覆写补齐 BJ 后，必须立即失效旧缓存返回最新计数
+            st.write_day_1m("2026-12-22", _make_sample_bars("2026-12-22", ["600519.SH", "000001.SZ", "920220.BJ"]), finalize=True, auto_prune=False)
+            self.assertEqual(st.day_exchange_counts("2026-12-22"), {"SH": 1, "SZ": 1, "BJ": 1, "total": 3})
+
+            # 清理过期分区后必须失效缓存并返回 None
+            st.write_day_1m("2026-12-23", _make_sample_bars("2026-12-23", ["600519.SH"]), finalize=True, auto_prune=False)
+            removed = st.prune_full_minute_partitions(1)
+            self.assertEqual(removed, 1)
+            self.assertIsNone(st.day_exchange_counts("2026-12-22"))
+            self.assertEqual(st.day_exchange_counts("2026-12-23"), {"SH": 1, "SZ": 0, "BJ": 0, "total": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
