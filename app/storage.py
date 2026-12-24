@@ -165,7 +165,7 @@ class ParquetStorage:
             return set()
 
     def _save_finalized(self, days: set[str]) -> None:
-        tmp = self._finalized_path.with_suffix(".json.tmp")
+        tmp = self._finalized_path.with_name(f"finalized_days.tmp.{os.getpid()}.part")
         payload = json.dumps(sorted(days), indent=2)
         with tmp.open("w", encoding="utf-8") as f:
             f.write(payload)

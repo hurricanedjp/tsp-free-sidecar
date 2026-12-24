@@ -7,7 +7,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from app.aggregator import aggregator, is_intraday_session_active, is_trading_window
+from app.aggregator import aggregator, is_day_partition_healthy, is_intraday_session_active, is_trading_window
 from app.providers.http_sources import http_sources
 from app.providers.qmt_bridge import qmt_bridge
 from app.storage import storage
@@ -147,18 +147,18 @@ async def _fetch_single_symbol_minute(
                 else:
                     pulled, upstream_ok = await http_sources.fetch_qq_5d_1m_result(norm_sym)
                     if not pulled:
-                        pulled = await http_sources.fetch_eastmoney_1m_recent(norm_sym, ndays=1)
-                        if pulled:
-                            upstream_ok = True
+                        pulled, em_ok = await http_sources.fetch_eastmoney_1m_recent_result(norm_sym, ndays=1)
+                        upstream_ok = True if pulled else (upstream_ok and em_ok)
             else:
                 pulled, upstream_ok = await http_sources.fetch_qq_5d_1m_result(norm_sym)
                 # 批量同步时不再让大量退市/停牌股去撞慢速东财断连重试；单股/小批量看盘才走东财兜底
                 if not pulled and not is_bulk:
-                    pulled = await http_sources.fetch_eastmoney_1m_recent(norm_sym, ndays=5)
+                    pulled, em_ok = await http_sources.fetch_eastmoney_1m_recent_result(norm_sym, ndays=5)
+                    upstream_ok = True if pulled else (upstream_ok and em_ok)
                     if not pulled:
                         pulled = await http_sources.fetch_qq_intraday_1m(norm_sym)
-                    if pulled:
-                        upstream_ok = True
+                        if pulled:
+                            upstream_ok = True
         else:
             pulled, sina_ok = await http_sources.fetch_sina_kline_result(norm_sym, freq=freq, datalen=1970)
             upstream_ok = sina_ok
@@ -232,6 +232,14 @@ async def _try_local_1m_fastpath(
         return aggregator.has_memory_coverage(day_s)
 
     recent_days = await http_sources.fetch_recent_trading_days()
+    recent_window = set(recent_days or [])
+
+    def _is_local_day_usable(day_s: str) -> bool:
+        # 近 5 日可自愈窗口内强制校验健康度，避免残缺封账分区通过快路径静默漏股
+        if not recent_window or day_s in recent_window:
+            return is_day_partition_healthy(day_s, store=storage)
+        return storage.is_day_finalized(day_s)
+
     if recent_days and start_day >= recent_days[0]:
         target_days = [d for d in recent_days if start_day <= d <= end_day]
         if end_day == today_str and is_intraday_session_active(now_bj) and today_str not in target_days:
@@ -242,7 +250,7 @@ async def _try_local_1m_fastpath(
             avail_days.append(today_str)
         if not avail_days:
             return []
-        if all(_has_local_mem_for_day(d) or storage.is_day_finalized(d) for d in avail_days):
+        if all(_has_local_mem_for_day(d) or _is_local_day_usable(d) for d in avail_days):
             now_ts = time.time()
             if (now_ts - _LAST_GAP_WARN_TS) >= 60.0:
                 _LAST_GAP_WARN_TS = now_ts
@@ -270,7 +278,7 @@ async def _try_local_1m_fastpath(
 
         if _has_local_mem_for_day(day_s):
             plan.append((day_s, "mem"))
-        elif storage.is_day_finalized(day_s):
+        elif _is_local_day_usable(day_s):
             plan.append((day_s, "disk"))
         else:
             return None
@@ -368,7 +376,7 @@ async def handle_full_minute(payload: dict) -> list[dict]:
             bars = aggregator.get_today_bars(norm_syms or None, req_start_s, req_end_s)
             if bars and (not need_full_hit or all(s in {r["symbol"] for r in bars} for s in norm_syms)):
                 return bars
-        if storage.is_day_finalized(today_str):
+        if is_day_partition_healthy(today_str, store=storage):
             rows = await asyncio.to_thread(
                 storage.read_day_1m, today_str, norm_syms or None, req_start_s, req_end_s
             )
@@ -481,15 +489,20 @@ async def handle_daily(payload: dict) -> list[dict]:
     recent_days = await http_sources.fetch_recent_trading_days()
     cal_fresh = bool(recent_days) and not http_sources.cal_is_stale
     latest_trade_date = recent_days[-1] if cal_fresh else None
+    hhmm_now = now_bj.hour * 100 + now_bj.minute
+    is_live_session = is_intraday_session_active(now_bj)
+    # 节假日周一~周五 09:35~15:05 且日历新鲜确认今日休市时，按非交易时段短路
+    if is_live_session and cal_fresh and hhmm_now >= 935 and today_str not in recent_days:
+        is_live_session = False
 
     # 1. 仅在交易日历新鲜时，非交易窗口内请求最新交易日之后的空白日期才短路返回空
-    if cal_fresh and latest_trade_date and start_date > latest_trade_date and not is_intraday_session_active(now_bj):
+    if cal_fresh and latest_trade_date and start_date > latest_trade_date and not is_live_session:
         return []
 
     # 2. 最新交易日极速快照通道（覆盖当日盘后、隔天凌晨 [昨, 今]、周末、节假日补同步）
     snap_target = (
         today_str
-        if (is_intraday_session_active(now_bj) and start_date == end_date == today_str)
+        if (is_live_session and start_date == end_date == today_str)
         else latest_trade_date
     )
     if snap_target and start_date == snap_target and end_date >= snap_target:

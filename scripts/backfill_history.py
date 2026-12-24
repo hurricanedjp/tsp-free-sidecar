@@ -62,13 +62,13 @@ async def run_backfill(
 
             recent_days = sorted(day_buckets.keys())[-max(1, min(days, 5)) :]
             target_days = finalizable_trading_days(recent_days, _bj_now())
-            logger.warning("传入 --limit=%d 测试模式，仅写入隔离文件 *.limit_test.part，绝不触碰正式日分区", limit)
+            logger.warning("传入 --limit=%d 测试模式，仅写入隔离文件 *.tmp.limit_test.part，绝不触碰正式日分区", limit)
             for day_str in target_days:
                 bars = day_buckets[day_str]
                 df = storage._bars_to_df(bars)
                 if df.is_empty():
                     continue
-                out_path = storage._daily_dir / f"{day_str}.limit_test.part"
+                out_path = storage._daily_dir / f"{day_str}.tmp.limit_test.part"
                 df.write_parquet(out_path, compression="zstd")
                 logger.info("测试写入隔离文件 %s: %d 行", out_path.name, df.height)
     else:

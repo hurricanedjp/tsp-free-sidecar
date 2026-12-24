@@ -306,7 +306,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("app.aggregator.storage", st),
                 patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "600519.SH"]),
-                patch("app.aggregator.http_sources.fetch_qq_5d_1m", new=AsyncMock(return_value=partial_bars)),
+                patch("app.aggregator.http_sources.fetch_qq_5d_1m_result", new=AsyncMock(return_value=(partial_bars, True))),
                 patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
             ):
                 res = await agg.reconcile_with_tencent(days=5, auto_prune=False)
@@ -330,8 +330,8 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator._MIN_FINALIZE_BJ", 0),
                 patch("app.aggregator.registry.all_symbols", return_value=syms),
                 patch(
-                    "app.aggregator.http_sources.fetch_qq_5d_1m",
-                    new=AsyncMock(side_effect=lambda s: _make_sample_bars("2026-12-11", [s])),
+                    "app.aggregator.http_sources.fetch_qq_5d_1m_result",
+                    new=AsyncMock(side_effect=lambda s: (_make_sample_bars("2026-12-11", [s]), True)),
                 ),
                 patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
             ):
@@ -349,6 +349,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("app.router_service.storage", st),
                 patch("app.router_service.aggregator.has_memory_coverage", return_value=False),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 1),
+                patch("app.aggregator._MIN_FINALIZE_SH", 0),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 0),
+                patch("app.aggregator.registry.all_symbols", return_value=[]),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-09-30", "2026-10-09"])),
             ):
                 rows = await router_service._try_local_1m_fastpath(
@@ -372,6 +377,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("app.router_service.storage", st),
                 patch("app.router_service.aggregator.has_memory_coverage", return_value=False),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 1),
+                patch("app.aggregator._MIN_FINALIZE_SH", 0),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 0),
+                patch("app.aggregator.registry.all_symbols", return_value=[]),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=recent)),
             ):
                 rows = await router_service._try_local_1m_fastpath(
@@ -524,6 +534,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(backfill_history.registry, "all_symbols", return_value=["000001.SZ", "600519.SH"]),
                 patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "600519.SH"]),
                 patch.object(backfill_history.http_sources, "fetch_qq_5d_1m", new=AsyncMock(return_value=bars)),
+                patch.object(backfill_history.http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=(bars, True))),
                 patch.object(backfill_history.http_sources, "close", new=AsyncMock()),
                 patch.object(backfill_history, "_bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
                 patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
@@ -531,7 +542,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 await backfill_history.run_backfill("1m", 5, 2, True, True, limit=1)
                 self.assertFalse(st.is_day_finalized("2026-12-11"))
                 self.assertFalse((st._daily_dir / "2026-12-11.parquet").exists())
-                self.assertTrue((st._daily_dir / "2026-12-11.limit_test.part").exists())
+                self.assertTrue((st._daily_dir / "2026-12-11.tmp.limit_test.part").exists())
                 # 即便 limit=0，未达到全市场完整度门槛也绝不允许封账
                 await backfill_history.run_backfill("1m", 5, 2, True, True, limit=0)
                 self.assertFalse(st.is_day_finalized("2026-12-11"))
@@ -620,8 +631,8 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                     patch("app.aggregator._MIN_FINALIZE_BJ", 0),
                     patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "600519.SH"]),
                     patch(
-                        "app.aggregator.http_sources.fetch_qq_5d_1m",
-                        new=AsyncMock(side_effect=lambda s: _make_sample_bars("2026-12-14", [s])),
+                        "app.aggregator.http_sources.fetch_qq_5d_1m_result",
+                        new=AsyncMock(side_effect=lambda s: (_make_sample_bars("2026-12-14", [s]), True)),
                     ),
                     patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 15, 12, 0)),
                 ):
@@ -716,6 +727,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             ]
             with (
                 patch("app.router_service.storage", st),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 1),
+                patch("app.aggregator._MIN_FINALIZE_SH", 0),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 0),
+                patch("app.aggregator.registry.all_symbols", return_value=[]),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-14", "2026-12-15"])),
                 patch("app.router_service.aggregator.get_day_bars", return_value=today_bars),
             ):
@@ -756,9 +772,14 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("app.router_service.storage", st),
                 patch("app.router_service.datetime") as mock_dt,
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 1),
+                patch("app.aggregator._MIN_FINALIZE_SH", 0),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 0),
+                patch("app.aggregator.registry.all_symbols", return_value=[]),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-18"])),
                 patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], True))),
-                patch.object(http_sources, "fetch_eastmoney_1m_recent", new=AsyncMock(return_value=em_bars)) as mock_em,
+                patch.object(http_sources, "fetch_eastmoney_1m_recent_result", new=AsyncMock(return_value=(em_bars, True))) as mock_em,
             ):
                 mock_dt.now.return_value = now_sat.replace(tzinfo=_BJ)
                 mock_dt.strptime = datetime.strptime
@@ -835,8 +856,8 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             st = ParquetStorage(Path(tmp))
             agg = IntradayAggregator()
 
-            async def _fake_qq(sym: str) -> list[dict]:
-                return _make_sample_bars("2026-12-18", [sym])
+            async def _fake_qq(sym: str) -> tuple[list[dict], bool]:
+                return _make_sample_bars("2026-12-18", [sym]), True
 
             qq_mock = AsyncMock(side_effect=_fake_qq)
             em_mock = AsyncMock(return_value=[])
@@ -845,7 +866,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 19, 10, 0)),
                 patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "920220.BJ"]),
                 patch("app.aggregator.check_day_1m_completeness", return_value=(True, {"symbols": 2, "rows": 4, "full_symbols": 2, "full_ratio": 1.0, "max_dt": "2026-12-18 15:00:00"})),
-                patch.object(http_sources, "fetch_qq_5d_1m", new=qq_mock),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=qq_mock),
                 patch.object(http_sources, "fetch_eastmoney_1m_recent", new=em_mock),
             ):
                 res = await agg.reconcile_with_tencent(days=5, auto_prune=False, force=True)
@@ -1101,6 +1122,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             now_tue = datetime(2026, 12, 22, 10, 0)
             with (
                 patch("app.router_service.storage", st),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 1),
+                patch("app.aggregator._MIN_FINALIZE_SH", 0),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 0),
+                patch("app.aggregator.registry.all_symbols", return_value=[]),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-18", "2026-12-21"])),
             ):
                 # 单股缺 12-21 当日：必须返回 None 触发回退补拉
@@ -1234,8 +1260,8 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             day1_path = st._daily_dir / "2026-12-22.parquet"
             day1_mtime_before = day1_path.stat().st_mtime_ns
 
-            async def _fake_qq(sym: str) -> list[dict]:
-                return _make_sample_bars("2026-12-22", [sym]) + _make_sample_bars("2026-12-23", [sym])
+            async def _fake_qq(sym: str) -> tuple[list[dict], bool]:
+                return _make_sample_bars("2026-12-22", [sym]) + _make_sample_bars("2026-12-23", [sym]), True
 
             with (
                 patch("app.aggregator.storage", st),
@@ -1249,7 +1275,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator.registry.all_symbols", return_value=syms),
                 patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 10, 0)),
                 patch("app.aggregator._trim_malloc") as mock_trim,
-                patch.object(http_sources, "fetch_qq_5d_1m", new=AsyncMock(side_effect=_fake_qq)),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(side_effect=_fake_qq)),
             ):
                 res = await agg.reconcile_with_tencent(days=5, auto_prune=False, force=False)
 
@@ -1289,8 +1315,8 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             # 本轮北交所到达，但 4 只深市标的超时返回空
             new_syms = [f"60{i:04d}.SH" for i in range(6)] + [f"00{i:04d}.SZ" for i in range(2)] + ["920220.BJ"]
 
-            async def _fake_qq(sym: str) -> list[dict]:
-                return _make_sample_bars(day, [sym]) if sym in new_syms else []
+            async def _fake_qq(sym: str) -> tuple[list[dict], bool]:
+                return (_make_sample_bars(day, [sym]) if sym in new_syms else []), True
 
             with (
                 patch("app.aggregator.storage", st),
@@ -1303,7 +1329,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator._MIN_FINALIZE_BJ", 1),
                 patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 10, 0)),
                 patch("app.aggregator._trim_malloc"),
-                patch.object(http_sources, "fetch_qq_5d_1m", new=AsyncMock(side_effect=_fake_qq)),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(side_effect=_fake_qq)),
             ):
                 res = await agg.reconcile_with_tencent(days=5, auto_prune=False)
 
@@ -1379,7 +1405,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 await backfill_history.run_backfill("1m", 5, 2, True, True, limit=1)
             self.assertTrue(st.is_day_finalized(day))
             self.assertEqual(len(st.read_day_1m(day)), 40)
-            self.assertTrue((st._daily_dir / f"{day}.limit_test.part").exists())
+            self.assertTrue((st._daily_dir / f"{day}.tmp.limit_test.part").exists())
 
     async def test_44_corrupt_finalized_json_aborts_reconcile_before_any_upstream_call(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1559,6 +1585,254 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             st_other = ParquetStorage(Path(tmp))
             st_other.write_day_1m("2026-12-24", _make_sample_bars("2026-12-24", ["000001.SZ", "600519.SH"]), finalize=True, auto_prune=False)
             self.assertEqual(len(st.read_day_1m("2026-12-24")), 4)
+
+    async def test_52_reconcile_network_outage_never_blacklists_and_skips_only_confirmed_empty_same_day(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            agg = IntradayAggregator()
+            syms3 = ["600519.SH", "000001.SZ", "920220.BJ"]
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=syms3),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 15, 10)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], False))),
+            ):
+                await agg.reconcile_with_tencent(days=1, auto_prune=False)
+                await agg.reconcile_with_tencent(days=1, auto_prune=False)
+            self.assertEqual(agg._reconcile_empty_skip_until, {})
+
+            # 恢复后必须正常请求全部 3 只标的
+            rec_mock = AsyncMock(side_effect=lambda s: (_make_sample_bars("2026-12-24", [s]), True))
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=syms3),
+                patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 2),
+                patch("app.aggregator._MIN_FINALIZE_ROWS", 4),
+                patch("app.aggregator._MIN_BARS_PER_FULL_SYMBOL", 2),
+                patch("app.aggregator._MIN_FINALIZE_SH", 1),
+                patch("app.aggregator._MIN_FINALIZE_SZ", 1),
+                patch("app.aggregator._MIN_FINALIZE_BJ", 1),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 15, 25)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=rec_mock),
+            ):
+                res = await agg.reconcile_with_tencent(days=1, auto_prune=False)
+            self.assertEqual(rec_mock.await_count, 3)
+            self.assertEqual(res["written"].get("2026-12-24"), 6)
+
+            # 确认 ok=True 空返回连续 2 轮：当日跳过，但跨日必须清空以便停牌复牌股次日立即拉取
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=syms3),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 16, 0)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], True))),
+            ):
+                await agg.reconcile_with_tencent(days=1, auto_prune=False)
+                await agg.reconcile_with_tencent(days=1, auto_prune=False)
+            self.assertEqual(len(agg._reconcile_empty_skip_until), 3)
+
+            next_day_mock = AsyncMock(side_effect=lambda s: (_make_sample_bars("2026-12-25", [s]), True))
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=syms3),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 25, 15, 10)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=next_day_mock),
+            ):
+                await agg.reconcile_with_tencent(days=1, auto_prune=False)
+            self.assertEqual(next_day_mock.await_count, 3)
+
+    async def test_53_partial_throttle_stages_unfinalized_and_fastpath_rejects_unhealthy_day(self) -> None:
+        from app.aggregator import is_day_partition_healthy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            agg = IntradayAggregator()
+            healthy_syms = [f"60{i:04d}.SH" for i in range(1300)] + [f"00{i:04d}.SZ" for i in range(2700)] + [f"92{i:04d}.BJ" for i in range(200)]
+            st.write_day_1m("2026-12-23", _make_sample_bars("2026-12-23", healthy_syms), finalize=True, auto_prune=False)
+
+            # 1) 限流缺 180 只 SH: 剩 4020 (>=4000) 且 SH=1120 (>=1000)，但 1120 < 1300 * 0.98 = 1274
+            throttled = set(healthy_syms[180:])
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator._MIN_FINALIZE_ROWS", 7000),
+                patch("app.aggregator._MIN_BARS_PER_FULL_SYMBOL", 2),
+                patch("app.aggregator.registry.all_symbols", return_value=healthy_syms),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 15, 10)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(side_effect=lambda s: (_make_sample_bars("2026-12-24", [s]), True) if s in throttled else ([], False))),
+            ):
+                res1 = await agg.reconcile_with_tencent(days=1, auto_prune=False)
+                self.assertEqual(res1["written"], {})
+                self.assertIn("2026-12-24", res1["skipped"])
+                # 必须已暂存未封账，且不得提前盖 finalized 章
+                self.assertFalse(st.is_day_finalized("2026-12-24"))
+                self.assertTrue((st._daily_dir / "2026-12-24.parquet").exists())
+                self.assertFalse(is_day_partition_healthy("2026-12-24", store=st))
+
+            # 快路径必须拒绝返回未健康日
+            with (
+                patch("app.router_service.storage", st),
+                patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-23", "2026-12-24"])),
+            ):
+                fast = await router_service._try_local_1m_fastpath(
+                    healthy_syms[:200], "2026-12-24 09:30:00", "2026-12-24 15:00:00", "2026-12-24", datetime(2026, 12, 24, 15, 12), is_bulk=True
+                )
+                self.assertIsNone(fast)
+
+            # 2) 下轮仅补回缺失的 180 只 SH，必须与暂存数据取并集并成功封账
+            missing_only = set(healthy_syms[:180])
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator._MIN_FINALIZE_ROWS", 7000),
+                patch("app.aggregator._MIN_BARS_PER_FULL_SYMBOL", 2),
+                patch("app.aggregator.registry.all_symbols", return_value=healthy_syms),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 15, 20)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(side_effect=lambda s: (_make_sample_bars("2026-12-24", [s]), True) if s in missing_only else ([], False))),
+            ):
+                res2 = await agg.reconcile_with_tencent(days=1, auto_prune=False)
+                self.assertEqual(res2["written"].get("2026-12-24"), 8400)
+                self.assertTrue(st.is_day_finalized("2026-12-24"))
+                self.assertTrue(is_day_partition_healthy("2026-12-24", store=st))
+
+    async def test_54_http_sources_real_response_parsing_errors_and_business_codes(self) -> None:
+        import httpx
+
+        req = httpx.Request("GET", "https://example.test")
+        # 1) 腾讯 5 日 1m: HTTP 500 与 code!=0 必须返回 ok=False
+        resp_500 = httpx.Response(500, text="server error", request=req)
+        with (
+            patch.object(http_sources._client, "get", new=AsyncMock(return_value=resp_500)),
+            patch("app.providers.http_sources.asyncio.sleep", new=AsyncMock()),
+        ):
+            bars, ok = await http_sources.fetch_qq_5d_1m_result("000001.SZ")
+        self.assertEqual(bars, [])
+        self.assertFalse(ok)
+
+        resp_bad_code = httpx.Response(200, json={"code": -1, "msg": "rate limited", "data": {}}, request=req)
+        with patch.object(http_sources._client, "get", new=AsyncMock(return_value=resp_bad_code)):
+            bars, ok = await http_sources.fetch_qq_5d_1m_result("000001.SZ")
+        self.assertEqual(bars, [])
+        self.assertFalse(ok)
+
+        # 2) 新浪 JSONP: null 为确认空 (ok=True)，乱码报文为失败 (ok=False)
+        resp_null = httpx.Response(200, text="null", request=req)
+        with patch.object(http_sources._client, "get", new=AsyncMock(return_value=resp_null)):
+            bars, ok = await http_sources.fetch_sina_kline_result("000001.SZ", "5m")
+        self.assertEqual(bars, [])
+        self.assertTrue(ok)
+
+        resp_garbage = httpx.Response(200, text="<html>blocked</html>", request=req)
+        with patch.object(http_sources._client, "get", new=AsyncMock(return_value=resp_garbage)):
+            bars, ok = await http_sources.fetch_sina_kline_result("000001.SZ", "5m")
+        self.assertEqual(bars, [])
+        self.assertFalse(ok)
+
+        # 3) 东财 1m rc!=0 必须返回 ok=False
+        with patch.object(http_sources, "_get_eastmoney_json", new=AsyncMock(return_value={"rc": 100, "data": None})):
+            bars, ok = await http_sources.fetch_eastmoney_1m_recent_result("000001.SZ", ndays=1)
+        self.assertEqual(bars, [])
+        self.assertFalse(ok)
+
+        # 4) 五档半零畸形档位 (bp>0, bv==0) 必须丢弃，合法 [0.0, 0] 必须保留
+        parts = [""] * 40
+        parts[1], parts[2], parts[3], parts[4], parts[5], parts[6] = "测试", "000001", "10.00", "9.90", "9.95", "100"
+        parts[9], parts[10] = "10.00", "50"
+        parts[11], parts[12] = "9.99", "0"  # 畸形半零档位
+        parts[19], parts[20] = "0.00", "0"  # 涨停合法全零档位
+        parts[30] = "20261224150000"
+        parts[33], parts[34], parts[35] = "10.05", "9.90", "10.00/100/100000"
+        rec = _parse_qq_quote_line("sz000001", "~".join(parts), {"sz000001": "000001.SZ"})
+        assert rec is not None
+        self.assertEqual(rec["bids"], [[10.0, 50]])
+        self.assertEqual(rec["asks"], [[0.0, 0]])
+
+    async def test_55_holiday_intraday_handle_daily_short_circuits_and_1m_em_timeout_no_neg_cache(self) -> None:
+        # 1) 周三节假日 10:30 日历新鲜且不含今日时，handle_daily 必须 0 外网短路
+        old_stale = http_sources._cal_stale
+        try:
+            http_sources._cal_stale = False
+            now_holiday = datetime(2026, 10, 1, 10, 30)  # 国庆周四盘中时段
+            with (
+                patch("app.router_service.datetime") as mock_dt,
+                patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-09-29", "2026-09-30"])),
+                patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=([], True))) as mock_hist,
+                patch("app.router_service.aggregator.refresh_full_quotes_once", new=AsyncMock(return_value=[])) as mock_snap,
+            ):
+                mock_dt.now.return_value = now_holiday.replace(tzinfo=_BJ)
+                mock_dt.strptime = datetime.strptime
+                mock_dt.fromtimestamp = datetime.fromtimestamp
+                rows = await router_service.handle_daily({
+                    "symbols": ["000001.SZ"],
+                    "start_time": "2026-10-01",
+                    "end_time": "2026-10-01",
+                })
+            self.assertEqual(rows, [])
+            mock_hist.assert_not_awaited()
+            mock_snap.assert_not_awaited()
+        finally:
+            http_sources._cal_stale = old_stale
+
+        # 2) 1m 单股路径：腾讯返回 ([], True) 后东财超时 ([], False)，不得写入负缓存
+        backup = dict(router_service._EMPTY_CACHE)
+        try:
+            router_service._EMPTY_CACHE.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                st = ParquetStorage(Path(tmp))
+                with (
+                    patch("app.router_service.storage", st),
+                    patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], True))),
+                    patch.object(http_sources, "fetch_eastmoney_1m_recent_result", new=AsyncMock(return_value=([], False))),
+                    patch.object(http_sources, "fetch_qq_intraday_1m", new=AsyncMock(return_value=[])),
+                ):
+                    out = await router_service._fetch_single_symbol_minute(
+                        "920999.BJ", datetime(2026, 12, 23, 0, 0), datetime(2026, 12, 23, 23, 59), "stock", "1m"
+                    )
+                self.assertEqual(out, [])
+                self.assertEqual(len(router_service._EMPTY_CACHE), 0)
+        finally:
+            router_service._EMPTY_CACHE.clear()
+            router_service._EMPTY_CACHE.update(backup)
+
+    async def test_56_loop_fail_streak_backoff_and_finalized_pid_tmp_cleanup(self) -> None:
+        from fastapi import HTTPException
+        from app.main import _validate_symbols_limit
+
+        # 1) finalized_days.tmp.<pid>.part 启动自动清理
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ParquetStorage(Path(tmp))
+            pid_tmp = st._meta_dir / "finalized_days.tmp.99999.part"
+            pid_tmp.write_text("[]", encoding="utf-8")
+            ParquetStorage(Path(tmp))
+            self.assertFalse(pid_tmp.exists())
+
+            # 2) _loop 当 written={} 且存在未健康分区时必须递增 _reconcile_fail_streak（不得清零）
+            agg = IntradayAggregator()
+            agg._running = True
+
+            async def _stop_sleep(_sec: float) -> None:
+                agg._running = False
+
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 15, 20)),
+                patch("app.aggregator.registry.refresh_if_needed"),
+                patch("app.aggregator.registry.all_symbols", return_value=["600519.SH", "000001.SZ", "920220.BJ"]),
+                patch("app.aggregator.asyncio.sleep", side_effect=_stop_sleep),
+                patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-24"])),
+                patch.object(agg, "reconcile_with_tencent", new=AsyncMock(return_value={"status": "ok", "written": {}, "skipped": {}})),
+            ):
+                await agg._loop()
+            self.assertEqual(agg._reconcile_fail_streak, 1)
+
+        # 3) /tsp/* symbols 上限校验拦截超限请求
+        _validate_symbols_limit({"symbols": ["000001.SZ"] * 10000})
+        with self.assertRaises(HTTPException) as ctx:
+            _validate_symbols_limit({"symbols": ["000001.SZ"] * 10001})
+        self.assertEqual(ctx.exception.status_code, 400)
 
 
 if __name__ == "__main__":

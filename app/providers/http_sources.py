@@ -115,11 +115,11 @@ def _parse_qq_quote_line(tc_code: str, payload: str, sym_map: dict[str, str]) ->
     for i in range(5):
         bp = _safe_float(parts[9 + i * 2])
         bv = _safe_float(parts[10 + i * 2])
-        if bp is not None and bv is not None and bp >= 0 and bv >= 0:
+        if bp is not None and bv is not None and ((bp > 0 and bv > 0) or (bp == 0 and bv == 0)):
             bids.append([bp, int(bv)])
         ap = _safe_float(parts[19 + i * 2])
         av = _safe_float(parts[20 + i * 2])
-        if ap is not None and av is not None and ap >= 0 and av >= 0:
+        if ap is not None and av is not None and ((ap > 0 and av > 0) or (ap == 0 and av == 0)):
             asks.append([ap, int(av)])
 
     return {
@@ -514,11 +514,11 @@ class HttpSourcesClient:
                     logger.warning("东财接口重试后仍失败 (%s): %s", url, exc)
         return None
 
-    async def fetch_eastmoney_1m_recent(self, symbol: str, ndays: int = 5) -> list[dict]:
-        """东方财富最近 5 个交易日 1 分钟线兜底（已过滤 09:30 零开盘价畸变点）。"""
+    async def fetch_eastmoney_1m_recent_result(self, symbol: str, ndays: int = 5) -> tuple[list[dict], bool]:
+        """东方财富最近 5 个交易日 1 分钟线兜底；返回 (bars, ok) 以区分网络失败与确认空数据。"""
         secid = to_eastmoney_secid(symbol)
         if not secid:
-            return []
+            return [], True
         url = "https://push2his.eastmoney.com/api/qt/stock/trends2/get"
         params = {
             "secid": secid,
@@ -527,8 +527,10 @@ class HttpSourcesClient:
             "ndays": str(max(1, min(ndays, 5))),
         }
         payload = await self._get_eastmoney_json(url, params)
-        if not payload:
-            return []
+        if not isinstance(payload, dict):
+            return [], False
+        if payload.get("rc") not in (None, 0, "0"):
+            return [], False
 
         trends = ((payload.get("data") or {}).get("trends")) or []
         norm_sym = normalize_symbol(symbol)
@@ -561,6 +563,11 @@ class HttpSourcesClient:
                 "volume": vol,
                 "amount": amt,
             })
+        return bars, True
+
+    async def fetch_eastmoney_1m_recent(self, symbol: str, ndays: int = 5) -> list[dict]:
+        """东方财富最近 5 个交易日 1 分钟线兜底（已过滤 09:30 零开盘价畸变点）。"""
+        bars, _ = await self.fetch_eastmoney_1m_recent_result(symbol, ndays=ndays)
         return bars
 
     async def fetch_eastmoney_kline_result(self, symbol: str, freq: str = "5m", limit: int = 1000) -> tuple[list[dict], bool]:
