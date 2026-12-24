@@ -414,12 +414,9 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
         ]
         now_ts = now_sun.replace(tzinfo=_BJ).timestamp()
         with (
-            patch("app.router_service.datetime") as mock_dt,
+            patch("app.router_service._bj_now", return_value=now_sun),
             patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-10", "2026-12-11"])),
         ):
-            mock_dt.now.return_value = now_sun.replace(tzinfo=_BJ)
-            mock_dt.strptime = datetime.strptime
-            mock_dt.fromtimestamp = datetime.fromtimestamp
             # 1) 周日只请求 12-13 -> 直接短路返回 []
             empty_rows = await router_service.handle_daily({
                 "symbols": ["000001.SZ"],
@@ -467,13 +464,10 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             now_sun = datetime(2026, 12, 13, 11, 0)
             syms = [f"00000{i}.SZ" for i in range(1, 8)]  # >5 批量跳过 Baostock
             with (
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_sun),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-10", "2026-12-11"])),
                 patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=([], False))),
             ):
-                mock_dt.now.return_value = now_sun.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_daily({
                     "symbols": syms,
                     "start_time": "2026-12-08",
@@ -484,13 +478,10 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
 
             # 若上游明确 200 返回空 (ok=True)，才写入负缓存
             with (
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_sun),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-10", "2026-12-11"])),
                 patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=([], True))),
             ):
-                mock_dt.now.return_value = now_sun.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 await router_service.handle_daily({
                     "symbols": syms,
                     "start_time": "2026-12-08",
@@ -533,7 +524,6 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator.storage", st),
                 patch.object(backfill_history.registry, "all_symbols", return_value=["000001.SZ", "600519.SH"]),
                 patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "600519.SH"]),
-                patch.object(backfill_history.http_sources, "fetch_qq_5d_1m", new=AsyncMock(return_value=bars)),
                 patch.object(backfill_history.http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=(bars, True))),
                 patch.object(backfill_history.http_sources, "close", new=AsyncMock()),
                 patch.object(backfill_history, "_bj_now", return_value=datetime(2026, 12, 13, 11, 0)),
@@ -577,16 +567,12 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             return full_quotes
 
         with (
-            patch("app.router_service.datetime") as mock_dt,
+            patch("app.router_service._bj_now", return_value=now_sun),
             patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-10", "2026-12-11"])),
             patch("app.router_service.aggregator.get_cached_quotes_with_ts", return_value=(None, 0.0)),
             patch("app.router_service.aggregator.refresh_full_quotes_once", side_effect=_fake_refresh),
             patch("app.router_service.time.time", return_value=now_ts),
         ):
-            mock_dt.now.return_value = now_sun.replace(tzinfo=_BJ)
-            mock_dt.strptime = datetime.strptime
-            mock_dt.fromtimestamp = datetime.fromtimestamp
-
             t1 = asyncio.create_task(router_service.handle_daily({
                 "symbols": ["000001.SZ"],
                 "start_time": "2026-12-11",
@@ -688,16 +674,13 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             ]
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_pm),
                 patch("app.router_service.aggregator.has_intraday_coverage", return_value=False),
                 patch("app.router_service.aggregator.has_memory_coverage", return_value=False),
                 patch("app.router_service.aggregator.get_today_bars", return_value=mem_only_pm),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-14", "2026-12-15"])),
                 patch.object(http_sources, "fetch_qq_intraday_1m", new=AsyncMock(return_value=qq_full_day)) as mock_qq,
             ):
-                mock_dt.now.return_value = now_pm.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_minute({
                     "symbols": ["600467.SH"],
                     "freq": "1m",
@@ -771,7 +754,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             em_bars = _make_sample_bars("2026-12-18", ["920220.BJ"])
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_sat),
                 patch("app.aggregator._MIN_FINALIZE_SYMBOLS", 1),
                 patch("app.aggregator._MIN_FINALIZE_SH", 0),
                 patch("app.aggregator._MIN_FINALIZE_SZ", 1),
@@ -781,10 +764,6 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], True))),
                 patch.object(http_sources, "fetch_eastmoney_1m_recent_result", new=AsyncMock(return_value=(em_bars, True))) as mock_em,
             ):
-                mock_dt.now.return_value = now_sat.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
-
                 # 1) 单股查询 920220.BJ：不得被空日分区短路，必须回退东财
                 rows = await router_service.handle_minute({
                     "symbols": ["920220.BJ"],
@@ -867,7 +846,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator.registry.all_symbols", return_value=["000001.SZ", "920220.BJ"]),
                 patch("app.aggregator.check_day_1m_completeness", return_value=(True, {"symbols": 2, "rows": 4, "full_symbols": 2, "full_ratio": 1.0, "max_dt": "2026-12-18 15:00:00"})),
                 patch.object(http_sources, "fetch_qq_5d_1m_result", new=qq_mock),
-                patch.object(http_sources, "fetch_eastmoney_1m_recent", new=em_mock),
+                patch.object(http_sources, "fetch_eastmoney_1m_recent_result", new=em_mock),
             ):
                 res = await agg.reconcile_with_tencent(days=5, auto_prune=False, force=True)
             self.assertEqual(res["status"], "ok")
@@ -895,7 +874,8 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             }
         }
         with patch.object(http_sources, "_get_eastmoney_json", new=AsyncMock(return_value=fake_payload)):
-            bars = await http_sources.fetch_eastmoney_1m_recent("920220.BJ", ndays=1)
+            bars, ok = await http_sources.fetch_eastmoney_1m_recent_result("920220.BJ", ndays=1)
+        self.assertTrue(ok)
         self.assertEqual([b["datetime"] for b in bars], [
             "2026-12-18 09:31:00",
             "2026-12-18 11:30:00",
@@ -1038,16 +1018,13 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             qq_bars = _make_sample_bars("2026-12-23", ["920978.BJ"])
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_close),
                 patch("app.router_service.aggregator.has_intraday_coverage", return_value=True),
                 patch("app.router_service.aggregator.has_memory_coverage", return_value=True),
                 patch("app.router_service.aggregator.get_today_bars", return_value=[]),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-22", "2026-12-23"])),
                 patch.object(http_sources, "fetch_qq_intraday_1m", new=AsyncMock(return_value=qq_bars)) as mock_qq,
             ):
-                mock_dt.now.return_value = now_close.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_minute({
                     "symbols": ["920978.BJ"],
                     "freq": "1m",
@@ -1073,16 +1050,13 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             now_after = datetime(2026, 12, 23, 15, 10)
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_after),
                 patch("app.router_service.aggregator.has_intraday_coverage", return_value=False),
                 patch("app.router_service.aggregator.has_memory_coverage", return_value=False),
                 patch("app.router_service.aggregator.has_full_day_coverage", return_value=False),
                 patch("app.router_service.aggregator.get_today_bars", return_value=[]),
                 patch.object(http_sources, "fetch_qq_intraday_1m", new=AsyncMock(return_value=full_today)) as mock_qq,
             ):
-                mock_dt.now.return_value = now_after.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service._fetch_single_symbol_minute(
                     "920978.BJ",
                     datetime(2026, 12, 23, 0, 0, 0),
@@ -1098,12 +1072,9 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             st.upsert_symbol_bars("920978.BJ", "stock", "1m", hist_day)
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_after),
                 patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], True))) as mock_qq5,
             ):
-                mock_dt.now.return_value = now_after.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 hist_rows = await router_service._fetch_single_symbol_minute(
                     "920978.BJ",
                     datetime(2026, 12, 22, 0, 0, 0),
@@ -1155,14 +1126,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
 
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_pm),
                 patch("app.router_service.aggregator.has_intraday_coverage", return_value=True),
                 patch("app.router_service.aggregator.get_today_bars", return_value=only_sz),
                 patch("app.router_service._fetch_single_symbol_minute", side_effect=_fake_single) as mock_single,
             ):
-                mock_dt.now.return_value = now_pm.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_full_minute({"symbols": ["000001.SZ", "920978.BJ"]})
             self.assertEqual(mock_single.await_count, 2)
             self.assertEqual({r["symbol"] for r in rows}, {"000001.SZ", "920978.BJ"})
@@ -1193,15 +1161,12 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             "volume": 81100.0, "amount": 170000000.0, "timestamp": int(now_ts * 1000),
         }]
         with (
-            patch("app.router_service.datetime") as mock_dt,
+            patch("app.router_service._bj_now", return_value=now_after),
             patch("app.router_service.time.time", return_value=now_ts),
             patch("app.router_service.aggregator.get_cached_quotes_with_ts", return_value=(quotes, now_ts)),
             patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-22", "2026-12-23"])),
             patch.object(http_sources, "fetch_qq_quotes_batch", new=AsyncMock(return_value=healed_bj)) as mock_batch,
         ):
-            mock_dt.now.return_value = now_after.replace(tzinfo=_BJ)
-            mock_dt.strptime = datetime.strptime
-            mock_dt.fromtimestamp = datetime.fromtimestamp
             rows = await router_service.handle_daily({
                 "symbols": ["000001.SZ", "000999.SZ", "920978.BJ"],
                 "start_time": "2026-12-23",
@@ -1398,7 +1363,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch.object(backfill_history, "storage", st),
                 patch.object(backfill_history.registry, "all_symbols", return_value=full_syms),
-                patch.object(backfill_history.http_sources, "fetch_qq_5d_1m", new=AsyncMock(side_effect=lambda s: _make_sample_bars(day, [s]))),
+                patch.object(backfill_history.http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(side_effect=lambda s: (_make_sample_bars(day, [s]), True))),
                 patch.object(backfill_history.http_sources, "close", new=AsyncMock()),
                 patch.object(backfill_history, "_bj_now", return_value=datetime(2026, 12, 24, 11, 0)),
             ):
@@ -1417,7 +1382,7 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
                 patch("app.aggregator.storage", st),
                 patch("app.aggregator.registry.all_symbols", return_value=["600519.SH", "000001.SZ", "920220.BJ"]),
                 patch("app.aggregator._trim_malloc"),
-                patch.object(http_sources, "fetch_qq_5d_1m", new=qq_mock),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=qq_mock),
             ):
                 with self.assertRaises(RuntimeError):
                     await agg.reconcile_with_tencent(days=5, auto_prune=False)
@@ -1482,13 +1447,10 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             expected = [{"symbol": "000001.SZ", "date": "2026-12-24", "open": 10.0, "high": 10.2, "low": 9.9, "close": 10.1, "volume": 100.0, "amount": 1000.0}]
             now_post = datetime(2026, 12, 24, 21, 0)
             with (
-                patch("app.router_service.datetime") as mock_dt,
-                patch.object(http_sources, "fetch_qq_5d_1m", new=AsyncMock(return_value=[])),
+                patch("app.router_service._bj_now", return_value=now_post),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=AsyncMock(return_value=([], True))),
                 patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=(expected, True))) as hist_mock,
             ):
-                mock_dt.now.return_value = now_post.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_daily({
                     "symbols": ["000001.SZ"],
                     "start_time": "2026-12-24T00:00:00",
@@ -1531,14 +1493,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             bulk_syms = [f"{i:06d}.SZ" for i in range(10)]
             with (
                 patch("app.router_service.storage", st),
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_mid),
                 patch("app.router_service.aggregator.has_intraday_coverage", return_value=False),
                 patch("app.router_service.aggregator.has_memory_coverage", return_value=False),
                 patch("app.router_service.aggregator.get_today_bars", return_value=_make_sample_bars("2026-12-24", ["000001.SZ"])),
             ):
-                mock_dt.now.return_value = now_mid.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_full_minute({"symbols": bulk_syms})
             self.assertEqual(rows, [])
 
@@ -1757,14 +1716,11 @@ class SidecarAsyncRobustnessTests(unittest.IsolatedAsyncioTestCase):
             http_sources._cal_stale = False
             now_holiday = datetime(2026, 10, 1, 10, 30)  # 国庆周四盘中时段
             with (
-                patch("app.router_service.datetime") as mock_dt,
+                patch("app.router_service._bj_now", return_value=now_holiday),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-09-29", "2026-09-30"])),
                 patch.object(http_sources, "fetch_qq_daily_result", new=AsyncMock(return_value=([], True))) as mock_hist,
                 patch("app.router_service.aggregator.refresh_full_quotes_once", new=AsyncMock(return_value=[])) as mock_snap,
             ):
-                mock_dt.now.return_value = now_holiday.replace(tzinfo=_BJ)
-                mock_dt.strptime = datetime.strptime
-                mock_dt.fromtimestamp = datetime.fromtimestamp
                 rows = await router_service.handle_daily({
                     "symbols": ["000001.SZ"],
                     "start_time": "2026-10-01",

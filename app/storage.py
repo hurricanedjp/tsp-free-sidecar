@@ -186,12 +186,6 @@ class ParquetStorage:
         with self._lock:
             return day_str in self._load_finalized(strict=False) and (self._daily_dir / f"{day_str}.parquet").exists()
 
-    def mark_day_finalized(self, day_str: str) -> None:
-        with self._lock:
-            days = self._load_finalized(strict=True)
-            days.add(day_str)
-            self._save_finalized(days)
-
     @staticmethod
     def _bars_to_df(bars: list[dict] | pl.DataFrame) -> pl.DataFrame:
         if isinstance(bars, pl.DataFrame):
@@ -337,8 +331,11 @@ class ParquetStorage:
                     ref[k] = counts[k]
         return ref
 
+    def _daily_parquet_files(self) -> list[Path]:
+        return sorted(f for f in self._daily_dir.glob("*.parquet") if _DATE_FILE_RE.match(f.name))
+
     def latest_day_str(self) -> str | None:
-        files = sorted(f for f in self._daily_dir.glob("*.parquet") if _DATE_FILE_RE.match(f.name))
+        files = self._daily_parquet_files()
         if not files:
             return None
         m = _DATE_FILE_RE.match(files[-1].name)
@@ -348,7 +345,7 @@ class ParquetStorage:
         """保留最近 N 个交易日全市场分区，0 表示永久保留。"""
         if retention_days <= 0:
             return 0
-        files = sorted(f for f in self._daily_dir.glob("*.parquet") if _DATE_FILE_RE.match(f.name))
+        files = self._daily_parquet_files()
         if len(files) <= retention_days:
             return 0
         to_remove = files[: len(files) - retention_days]
@@ -423,11 +420,7 @@ class ParquetStorage:
                 except Exception as exc:  # noqa: BLE001
                     logger.error("读取旧标的缓存 %s 失败，拒绝覆盖以防丢失历史: %s", path, exc)
                     raise
-                merged = (
-                    pl.concat([old_df, new_df], how="vertical_relaxed")
-                    .unique(subset=["symbol", "datetime"], keep="last")
-                    .sort(["symbol", "datetime"])
-                )
+                merged = self._bars_to_df(pl.concat([old_df, new_df], how="vertical_relaxed"))
             else:
                 merged = new_df
             self._write_atomic(merged, path)

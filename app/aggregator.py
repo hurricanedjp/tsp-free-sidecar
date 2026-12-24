@@ -368,18 +368,10 @@ class IntradayAggregator:
                     self._prev_cum[sym] = (cum_vol, cum_amt)
                     continue
                 prev_vol, prev_amt = self._prev_cum.get(sym, (0.0, 0.0))
-                if cum_vol >= prev_vol:
-                    delta_vol = cum_vol - prev_vol
-                    next_vol = cum_vol
-                else:
-                    delta_vol = 0.0
-                    next_vol = prev_vol
-                if cum_amt >= prev_amt:
-                    delta_amt = cum_amt - prev_amt
-                    next_amt = cum_amt
-                else:
-                    delta_amt = 0.0
-                    next_amt = prev_amt
+                delta_vol = max(0.0, cum_vol - prev_vol)
+                next_vol = max(cum_vol, prev_vol)
+                delta_amt = max(0.0, cum_amt - prev_amt)
+                next_amt = max(cum_amt, prev_amt)
                 self._prev_cum[sym] = (next_vol, next_amt)
 
                 sym_map = self._bars.get(sym)
@@ -430,25 +422,16 @@ class IntradayAggregator:
         with self._lock:
             if self._day != day_str or not self._bars:
                 return []
-            if symbols:
-                for sym in symbols:
-                    sym_map = self._bars.get(sym)
-                    if not sym_map:
+            sym_maps = (self._bars.get(sym) for sym in symbols) if symbols else self._bars.values()
+            for sym_map in sym_maps:
+                if not sym_map:
+                    continue
+                for dt_s, bar in sym_map.items():
+                    if start_s and dt_s < start_s:
                         continue
-                    for dt_s, bar in sym_map.items():
-                        if start_s and dt_s < start_s:
-                            continue
-                        if end_s and dt_s > end_s:
-                            continue
-                        rows.append(bar)
-            else:
-                for sym_map in self._bars.values():
-                    for dt_s, bar in sym_map.items():
-                        if start_s and dt_s < start_s:
-                            continue
-                        if end_s and dt_s > end_s:
-                            continue
-                        rows.append(bar)
+                    if end_s and dt_s > end_s:
+                        continue
+                    rows.append(bar)
         rows.sort(key=lambda r: (r["symbol"], r["datetime"]))
         return rows
 
@@ -693,20 +676,21 @@ class IntradayAggregator:
                 recent_days = await http_sources.fetch_recent_trading_days()
                 closed = finalizable_trading_days(recent_days, now)
                 if closed:
+                    reconcile_days = min(5, settings.full_minute_retention_days or 5)
+                    window_days = closed[-reconcile_days:]
                     ref_counts = storage.reference_exchange_counts()
                     reg_counts = _registry_exchange_counts()
                     missing = [
-                        d for d in closed[-min(5, settings.full_minute_retention_days or 5) :]
+                        d for d in window_days
                         if not is_day_partition_healthy(d, ref_counts=ref_counts, reg_counts=reg_counts)
                     ]
                     backoff_sec = min(3600.0, 300.0 * (2 ** min(self._reconcile_fail_streak, 4)))
                     if missing and (time.time() - self._last_reconcile_attempt_ts) >= backoff_sec:
                         self._last_reconcile_attempt_ts = time.time()
-                        reconcile_days = min(5, settings.full_minute_retention_days or 5)
                         res = await self.reconcile_with_tencent(days=reconcile_days)
                         ref_after = storage.reference_exchange_counts()
                         still_missing = [
-                            d for d in closed[-min(5, settings.full_minute_retention_days or 5) :]
+                            d for d in window_days
                             if not is_day_partition_healthy(d, ref_counts=ref_after, reg_counts=reg_counts)
                         ]
                         if (not res.get("written")) or still_missing:

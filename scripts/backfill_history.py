@@ -12,7 +12,6 @@ import logging
 import sys
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -53,7 +52,8 @@ async def run_backfill(
 
             async def _pull_1m(sym: str) -> list[dict]:
                 async with sem:
-                    return await http_sources.fetch_qq_5d_1m(sym)
+                    bars, _ = await http_sources.fetch_qq_5d_1m_result(sym)
+                    return bars
 
             results = await asyncio.gather(*(_pull_1m(s) for s in symbols))
             for bars in results:
@@ -75,7 +75,7 @@ async def run_backfill(
         async def _pull_multi(sym: str) -> None:
             atype = registry.infer_asset_type(sym)
             async with sem:
-                bars = await http_sources.fetch_sina_kline(sym, freq=freq, datalen=1970)
+                bars, _ = await http_sources.fetch_sina_kline_result(sym, freq=freq, datalen=1970)
             if bars:
                 storage.upsert_symbol_bars(sym, atype, freq, bars)
 

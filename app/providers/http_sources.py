@@ -61,6 +61,54 @@ def _safe_float(val: object) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _is_qq_ok(payload: object) -> bool:
+    return isinstance(payload, dict) and payload.get("code") in (None, 0, "0")
+
+
+def _parse_book_side(parts: list[str], base_idx: int) -> list[list[float | int]]:
+    side: list[list[float | int]] = []
+    for i in range(5):
+        p = _safe_float(parts[base_idx + i * 2])
+        v = _safe_float(parts[base_idx + 1 + i * 2])
+        if p is not None and v is not None and ((p > 0 and v > 0) or (p == 0 and v == 0)):
+            side.append([p, int(v)])
+    return side
+
+
+def _parse_eastmoney_bars(norm_sym: str, lines: list, *, intraday_only: bool = False) -> list[dict]:
+    bars: list[dict] = []
+    for line in lines:
+        cols = str(line).split(",")
+        if len(cols) < 7:
+            continue
+        dt_str = cols[0].strip()
+        if len(dt_str) == 16:
+            dt_str = f"{dt_str}:00"
+        if intraday_only:
+            hhmmss = dt_str[11:19]
+            if not (("09:31:00" <= hhmmss <= "11:30:00") or ("13:01:00" <= hhmmss <= "15:00:00")):
+                continue
+        open_p = _safe_float(cols[1])
+        close_p = _safe_float(cols[2])
+        high_p = _safe_float(cols[3])
+        low_p = _safe_float(cols[4])
+        vol = _safe_float(cols[5]) or 0.0  # 手
+        amt = _safe_float(cols[6]) or 0.0  # 元
+        if None in (open_p, close_p, high_p, low_p) or open_p <= 0:
+            continue
+        bars.append({
+            "symbol": norm_sym,
+            "datetime": dt_str,
+            "open": open_p,
+            "high": high_p,
+            "low": low_p,
+            "close": close_p,
+            "volume": vol,
+            "amount": amt,
+        })
+    return bars
+
+
 def _parse_qq_timestamp(raw: str) -> int | None:
     text = (raw or "").strip()
     if len(text) == 14 and text.isdigit():
@@ -110,17 +158,8 @@ def _parse_qq_quote_line(tc_code: str, payload: str, sym_map: dict[str, str]) ->
     )
     ts_ms = _parse_qq_timestamp(parts[30])
 
-    bids: list[list[float | int]] = []
-    asks: list[list[float | int]] = []
-    for i in range(5):
-        bp = _safe_float(parts[9 + i * 2])
-        bv = _safe_float(parts[10 + i * 2])
-        if bp is not None and bv is not None and ((bp > 0 and bv > 0) or (bp == 0 and bv == 0)):
-            bids.append([bp, int(bv)])
-        ap = _safe_float(parts[19 + i * 2])
-        av = _safe_float(parts[20 + i * 2])
-        if ap is not None and av is not None and ((ap > 0 and av > 0) or (ap == 0 and av == 0)):
-            asks.append([ap, int(av)])
+    bids = _parse_book_side(parts, 9)
+    asks = _parse_book_side(parts, 19)
 
     return {
         "symbol": sym,
@@ -220,49 +259,47 @@ class HttpSourcesClient:
     def cal_is_stale(self) -> bool:
         return self._cal_stale
 
+    def _cal_cache_hit(self, now_bj: datetime, now_ts: float, max_age_sec: float) -> tuple[bool, list[str]]:
+        bj_date = now_bj.strftime("%Y-%m-%d")
+        bj_hhmm = now_bj.hour * 100 + now_bj.minute
+        fresh = (
+            bool(self._cal_days)
+            and not self._cal_stale
+            and (now_ts - self._cal_ts) <= max_age_sec
+            and self._cal_bj_date == bj_date
+            # 跨越 09:31 开盘或 15:01 收盘临界点时强制失效刷新
+            and not (self._cal_bj_hhmm < 931 <= bj_hhmm)
+            and not (self._cal_bj_hhmm < 1501 <= bj_hhmm)
+        )
+        if fresh:
+            return True, list(self._cal_days)
+        if self._cal_last_fail_ts > 0 and (now_ts - self._cal_last_fail_ts) < 15.0:
+            self._cal_stale = True
+            return True, list(self._cal_days)
+        return False, []
+
     async def fetch_recent_trading_days(self, max_age_sec: float = 180.0) -> list[str]:
         """基于上证指数近5日1m接口提取真实交易日列表（升序，失败标记 stale 并短退避）。"""
         now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
-        bj_date = now_bj.strftime("%Y-%m-%d")
-        bj_hhmm = now_bj.hour * 100 + now_bj.minute
         now_ts = time.time()
-
-        def _is_cal_fresh() -> bool:
-            if not self._cal_days or self._cal_stale or (now_ts - self._cal_ts) > max_age_sec:
-                return False
-            if self._cal_bj_date != bj_date:
-                return False
-            # 跨越 09:31 开盘或 15:01 收盘临界点时强制失效刷新
-            if self._cal_bj_hhmm < 931 <= bj_hhmm:
-                return False
-            if self._cal_bj_hhmm < 1501 <= bj_hhmm:
-                return False
-            return True
-
-        if _is_cal_fresh():
-            return list(self._cal_days)
-        if self._cal_last_fail_ts > 0 and (now_ts - self._cal_last_fail_ts) < 15.0:
-            self._cal_stale = True
-            return list(self._cal_days)
+        hit, cached = self._cal_cache_hit(now_bj, now_ts, max_age_sec)
+        if hit:
+            return cached
 
         async with self._cal_lock:
             now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
-            bj_date = now_bj.strftime("%Y-%m-%d")
-            bj_hhmm = now_bj.hour * 100 + now_bj.minute
             now_ts = time.time()
-            if _is_cal_fresh():
-                return list(self._cal_days)
-            if self._cal_last_fail_ts > 0 and (now_ts - self._cal_last_fail_ts) < 15.0:
-                self._cal_stale = True
-                return list(self._cal_days)
-            bars = await self.fetch_qq_5d_1m("000001.SH")
+            hit, cached = self._cal_cache_hit(now_bj, now_ts, max_age_sec)
+            if hit:
+                return cached
+            bars, _ = await self.fetch_qq_5d_1m_result("000001.SH")
             if bars:
                 days = sorted({b["datetime"][:10] for b in bars if b.get("datetime")})
                 if days:
                     self._cal_days = days
                     self._cal_ts = now_ts
-                    self._cal_bj_date = bj_date
-                    self._cal_bj_hhmm = bj_hhmm
+                    self._cal_bj_date = now_bj.strftime("%Y-%m-%d")
+                    self._cal_bj_hhmm = now_bj.hour * 100 + now_bj.minute
                     self._cal_stale = False
                     self._cal_last_fail_ts = 0.0
                     return list(self._cal_days)
@@ -343,7 +380,7 @@ class HttpSourcesClient:
                     logger.warning("腾讯 5 日 1m 接口失败 (%s): %s", symbol, exc)
                     return [], False
 
-        if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0"):
+        if not _is_qq_ok(payload):
             logger.warning("腾讯 5 日 1m 业务码异常 (%s): code=%r", symbol, payload.get("code") if isinstance(payload, dict) else None)
             return [], False
 
@@ -356,11 +393,6 @@ class HttpSourcesClient:
             raw_list = day_node.get("data") or []
             bars.extend(_parse_qq_day_bars(norm_sym, date_raw, raw_list))
         return bars, True
-
-    async def fetch_qq_5d_1m(self, symbol: str) -> list[dict]:
-        """腾讯最近 5 个交易日 1m 分钟线（主源，支持个股/ETF/指数）。"""
-        bars, _ = await self.fetch_qq_5d_1m_result(symbol)
-        return bars
 
     async def fetch_qq_intraday_1m(self, symbol: str) -> list[dict]:
         """腾讯当日 1 分钟分时兜底接口。"""
@@ -437,11 +469,6 @@ class HttpSourcesClient:
             })
         return bars, True
 
-    async def fetch_sina_kline(self, symbol: str, freq: str = "5m", datalen: int = 1970) -> list[dict]:
-        """新浪财经多周期分钟 K 主源（支持个股/ETF/指数，单次最多 1970 根）。"""
-        bars, _ = await self.fetch_sina_kline_result(symbol, freq=freq, datalen=datalen)
-        return bars
-
     async def fetch_qq_mkline_result(self, symbol: str, freq: str = "5m", count: int = 640) -> tuple[list[dict], bool]:
         """腾讯多周期分钟 K 兜底接口；返回 (bars, ok) 以区分网络失败与确认空数据。"""
         tc = to_tencent(symbol)
@@ -457,7 +484,7 @@ class HttpSourcesClient:
             logger.warning("腾讯 %s 接口失败 (%s): %s", freq, symbol, exc)
             return [], False
 
-        if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0"):
+        if not _is_qq_ok(payload):
             logger.warning("腾讯 %s 业务码异常 (%s): code=%r", freq, symbol, payload.get("code") if isinstance(payload, dict) else None)
             return [], False
 
@@ -489,11 +516,6 @@ class HttpSourcesClient:
                 "amount": None,  # 腾讯 mkline 不提供可靠成交额，按契约置 None 不伪造
             })
         return bars, True
-
-    async def fetch_qq_mkline(self, symbol: str, freq: str = "5m", count: int = 640) -> list[dict]:
-        """腾讯多周期分钟 K 兜底接口（5m/15m/30m/60m，无精确成交额时 amount 置 None）。"""
-        bars, _ = await self.fetch_qq_mkline_result(symbol, freq=freq, count=count)
-        return bars
 
     async def _get_eastmoney_json(self, url: str, params: dict) -> dict | None:
         """东方财富接口短连接请求 + 单次重试，规避 keep-alive 断连。"""
@@ -533,42 +555,7 @@ class HttpSourcesClient:
             return [], False
 
         trends = ((payload.get("data") or {}).get("trends")) or []
-        norm_sym = normalize_symbol(symbol)
-        bars: list[dict] = []
-        for line in trends:
-            cols = str(line).split(",")
-            if len(cols) < 7:
-                continue
-            dt_str = cols[0].strip()
-            if len(dt_str) == 16:
-                dt_str = f"{dt_str}:00"
-            hhmmss = dt_str[11:19]
-            if not (("09:31:00" <= hhmmss <= "11:30:00") or ("13:01:00" <= hhmmss <= "15:00:00")):
-                continue
-            open_p = _safe_float(cols[1])
-            close_p = _safe_float(cols[2])
-            high_p = _safe_float(cols[3])
-            low_p = _safe_float(cols[4])
-            vol = _safe_float(cols[5]) or 0.0  # 手
-            amt = _safe_float(cols[6]) or 0.0  # 元
-            if None in (open_p, close_p, high_p, low_p) or open_p <= 0:
-                continue
-            bars.append({
-                "symbol": norm_sym,
-                "datetime": dt_str,
-                "open": open_p,
-                "high": high_p,
-                "low": low_p,
-                "close": close_p,
-                "volume": vol,
-                "amount": amt,
-            })
-        return bars, True
-
-    async def fetch_eastmoney_1m_recent(self, symbol: str, ndays: int = 5) -> list[dict]:
-        """东方财富最近 5 个交易日 1 分钟线兜底（已过滤 09:30 零开盘价畸变点）。"""
-        bars, _ = await self.fetch_eastmoney_1m_recent_result(symbol, ndays=ndays)
-        return bars
+        return _parse_eastmoney_bars(normalize_symbol(symbol), trends, intraday_only=True), True
 
     async def fetch_eastmoney_kline_result(self, symbol: str, freq: str = "5m", limit: int = 1000) -> tuple[list[dict], bool]:
         """东方财富不复权分钟 K 兜底；返回 (bars, ok) 以区分网络失败与确认空数据。"""
@@ -593,39 +580,7 @@ class HttpSourcesClient:
             return [], False
 
         klines = ((payload.get("data") or {}).get("klines")) or []
-        norm_sym = normalize_symbol(symbol)
-        bars: list[dict] = []
-        for line in klines:
-            cols = str(line).split(",")
-            if len(cols) < 7:
-                continue
-            dt_str = cols[0].strip()
-            if len(dt_str) == 16:
-                dt_str = f"{dt_str}:00"
-            open_p = _safe_float(cols[1])
-            close_p = _safe_float(cols[2])
-            high_p = _safe_float(cols[3])
-            low_p = _safe_float(cols[4])
-            vol = _safe_float(cols[5]) or 0.0
-            amt = _safe_float(cols[6]) or 0.0
-            if None in (open_p, close_p, high_p, low_p) or open_p <= 0:
-                continue
-            bars.append({
-                "symbol": norm_sym,
-                "datetime": dt_str,
-                "open": open_p,
-                "high": high_p,
-                "low": low_p,
-                "close": close_p,
-                "volume": vol,
-                "amount": amt,
-            })
-        return bars, True
-
-    async def fetch_eastmoney_kline(self, symbol: str, freq: str = "5m", limit: int = 1000) -> list[dict]:
-        """东方财富不复权分钟 K 兜底（5m/15m/30m/60m）。"""
-        bars, _ = await self.fetch_eastmoney_kline_result(symbol, freq=freq, limit=limit)
-        return bars
+        return _parse_eastmoney_bars(normalize_symbol(symbol), klines, intraday_only=False), True
 
     async def fetch_qq_daily_result(
         self,
@@ -664,7 +619,7 @@ class HttpSourcesClient:
                     resp = await self._client.get(url)
                     resp.raise_for_status()
                     payload = resp.json()
-                    if not isinstance(payload, dict) or payload.get("code") not in (None, 0, "0"):
+                    if not _is_qq_ok(payload):
                         raise ValueError(f"腾讯日 K 业务码异常: {payload.get('code') if isinstance(payload, dict) else None}")
                     rows = ((payload.get("data") or {}).get(tc) or {}).get("day") or []
                     seg_ok = True
@@ -705,16 +660,6 @@ class HttpSourcesClient:
 
         out = [dedup[k] for k in sorted(dedup)]
         return out, (not any_failed)
-
-    async def fetch_qq_daily(
-        self,
-        symbol: str,
-        start_date: str | None = None,
-        end_date: str | None = None,
-    ) -> list[dict]:
-        """腾讯不复权历史日 K（支持个股/ETF/指数/北交所，自动分段翻页）。"""
-        rows, _ = await self.fetch_qq_daily_result(symbol, start_date, end_date)
-        return rows
 
 
 http_sources = HttpSourcesClient()

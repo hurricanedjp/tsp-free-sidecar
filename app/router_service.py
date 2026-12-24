@@ -27,6 +27,26 @@ _LAST_GAP_WARN_TS = 0.0
 _MIN_DAILY_SNAPSHOT_VALID = 3000
 
 
+def _bj_now() -> datetime:
+    return datetime.now(_BJ_TZ).replace(tzinfo=None)
+
+
+def _extract_symbols(payload: dict) -> list[str]:
+    symbols = payload.get("symbols") or []
+    if isinstance(symbols, str):
+        return [s.strip() for s in symbols.split(",") if s.strip()]
+    return symbols
+
+
+def _has_required_symbols(rows: list[dict], norm_syms: list[str], require_all: bool) -> bool:
+    if not rows:
+        return False
+    if not require_all:
+        return True
+    found = {r["symbol"] for r in rows}
+    return all(s in found for s in norm_syms)
+
+
 def parse_dt_param(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -62,7 +82,7 @@ def _filter_range(
 
 
 def _neg_day_key(day_str: str | None) -> str:
-    return day_str or datetime.now(_BJ_TZ).strftime("%Y-%m-%d")
+    return day_str or _bj_now().strftime("%Y-%m-%d")
 
 
 def _is_neg_cached(sym: str, freq: str, day_str: str | None = None) -> bool:
@@ -100,7 +120,7 @@ async def _fetch_single_symbol_minute(
 ) -> list[dict]:
     norm_sym = normalize_symbol(symbol)
     asset_type = registry.infer_asset_type(norm_sym, asset_type_hint)
-    now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
+    now_bj = _bj_now()
     today_str = now_bj.strftime("%Y-%m-%d")
 
     eff_end = end_time or now_bj
@@ -310,9 +330,7 @@ async def handle_minute(payload: dict) -> list[dict]:
         if qmt_rows:
             return qmt_rows
 
-    symbols = payload.get("symbols") or []
-    if isinstance(symbols, str):
-        symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    symbols = _extract_symbols(payload)
     if not symbols:
         return []
 
@@ -324,7 +342,7 @@ async def handle_minute(payload: dict) -> list[dict]:
     if freq not in ("1m", "5m", "15m", "30m", "60m"):
         freq = "1m"
 
-    now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
+    now_bj = _bj_now()
     today_str = now_bj.strftime("%Y-%m-%d")
     eff_end = end_time or now_bj
     eff_start = start_time or (eff_end - timedelta(days=5))
@@ -356,12 +374,10 @@ async def handle_full_minute(payload: dict) -> list[dict]:
         if qmt_rows:
             return qmt_rows
 
-    symbols = payload.get("symbols") or []
-    if isinstance(symbols, str):
-        symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    symbols = _extract_symbols(payload)
     norm_syms = [normalize_symbol(s) for s in symbols] if symbols else []
 
-    now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
+    now_bj = _bj_now()
     today_str = now_bj.strftime("%Y-%m-%d")
     start_dt = parse_dt_param(payload.get("start_time"))
     end_dt = parse_dt_param(payload.get("end_time"))
@@ -374,19 +390,19 @@ async def handle_full_minute(payload: dict) -> list[dict]:
     if req_day == today_str:
         if aggregator.has_intraday_coverage(today_str, now_bj) or aggregator.has_memory_coverage(today_str):
             bars = aggregator.get_today_bars(norm_syms or None, req_start_s, req_end_s)
-            if bars and (not need_full_hit or all(s in {r["symbol"] for r in bars} for s in norm_syms)):
+            if _has_required_symbols(bars, norm_syms, need_full_hit):
                 return bars
         if is_day_partition_healthy(today_str, store=storage):
             rows = await asyncio.to_thread(
                 storage.read_day_1m, today_str, norm_syms or None, req_start_s, req_end_s
             )
-            if rows and (not need_full_hit or all(s in {r["symbol"] for r in rows} for s in norm_syms)):
+            if _has_required_symbols(rows, norm_syms, need_full_hit):
                 return rows
     elif storage.is_day_finalized(req_day):
         rows = await asyncio.to_thread(
             storage.read_day_1m, req_day, norm_syms or None, req_start_s, req_end_s
         )
-        if rows and (not need_full_hit or all(s in {r["symbol"] for r in rows} for s in norm_syms)):
+        if _has_required_symbols(rows, norm_syms, need_full_hit):
             return rows
 
     # 绝不回灌历史昨日数据冒充今日；大批量修复轮无今日完整数据时直接返回 [] 交由 TSP 空轮重试
@@ -411,9 +427,7 @@ async def handle_realtime(payload: dict) -> list[dict]:
         if qmt_rows:
             return qmt_rows
 
-    symbols = payload.get("symbols") or []
-    if isinstance(symbols, str):
-        symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    symbols = _extract_symbols(payload)
 
     if symbols:
         return await http_sources.fetch_qq_quotes_batch(symbols, batch_size=60, concurrency=8)
@@ -430,9 +444,7 @@ async def handle_depth5(payload: dict) -> list[dict]:
         if qmt_rows:
             return qmt_rows
 
-    symbols = payload.get("symbols") or []
-    if isinstance(symbols, str):
-        symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    symbols = _extract_symbols(payload)
     if not symbols:
         return []
 
@@ -469,14 +481,12 @@ async def handle_daily(payload: dict) -> list[dict]:
         if qmt_rows:
             return qmt_rows
 
-    symbols = payload.get("symbols") or []
-    if isinstance(symbols, str):
-        symbols = [s.strip() for s in symbols.split(",") if s.strip()]
+    symbols = _extract_symbols(payload)
     if not symbols:
         return []
 
     norm_syms = [normalize_symbol(s) for s in symbols]
-    now_bj = datetime.now(_BJ_TZ).replace(tzinfo=None)
+    now_bj = _bj_now()
     today_str = now_bj.strftime("%Y-%m-%d")
 
     start_dt = parse_dt_param(payload.get("start_time"))

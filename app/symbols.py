@@ -111,7 +111,6 @@ class InstrumentRegistry:
         self._etfs: list[str] = []
         self._indices: list[str] = []
         self._asset_map: dict[str, str] = {}
-        self._names: dict[str, str] = {}
 
     def _parquet_files(self) -> dict[str, Path]:
         return {
@@ -167,19 +166,15 @@ class InstrumentRegistry:
             etfs: list[str] = []
             indices: list[str] = []
             asset_map: dict[str, str] = {}
-            names: dict[str, str] = dict(self._names)
 
             for asset_type, path in self._parquet_files().items():
                 if not path.exists():
                     self._mtimes[asset_type] = -1.0
                     continue
                 try:
-                    df = pl.read_parquet(path, columns=["symbol", "name"])
-                    for row in df.iter_rows(named=True):
-                        sym = normalize_symbol(str(row["symbol"]))
-                        name = str(row.get("name") or "")
-                        if name:
-                            names[sym] = name
+                    df = pl.read_parquet(path, columns=["symbol"])
+                    for raw in df["symbol"].drop_nulls().to_list():
+                        sym = normalize_symbol(str(raw))
                         asset_map[sym] = asset_type
                         if asset_type == "stock":
                             stocks.append(sym)
@@ -250,7 +245,6 @@ class InstrumentRegistry:
             self._etfs = etfs
             self._indices = indices
             self._asset_map = asset_map
-            self._names = names
             logger.info(
                 "维表加载完成: stocks=%d, etfs=%d, indices=%d",
                 len(self._stocks), len(self._etfs), len(self._indices),
@@ -282,10 +276,6 @@ class InstrumentRegistry:
         if include_index:
             out.extend(self._indices)
         return list(dict.fromkeys(out))
-
-    def get_name(self, symbol: str) -> str | None:
-        self.refresh_if_needed()
-        return self._names.get(normalize_symbol(symbol))
 
 
 registry = InstrumentRegistry()
