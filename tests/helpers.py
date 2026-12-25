@@ -15,6 +15,7 @@ if not os.environ.get("SIDECAR_TEST_ALLOW_REAL_DIRS"):
     _TEST_ROOT = tempfile.mkdtemp(prefix="sidecar-test-")
     os.environ["SIDECAR_CACHE_DIR"] = os.path.join(_TEST_ROOT, "cache")
     os.environ["TSP_DATA_DIR"] = os.path.join(_TEST_ROOT, "tsp_data")
+    os.environ.pop("QMT_BRIDGE_URL", None)
     atexit.register(shutil.rmtree, _TEST_ROOT, True)
 
 from app import router_service  # noqa: E402

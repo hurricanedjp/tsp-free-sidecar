@@ -5,7 +5,7 @@ Depth5 exposes five-level bid/ask snapshots with quote timestamps, integer order
 ## Sub-features
 
 - `depth5-basic` returns HTTP `200` with one record per requested liquid symbol (`000001.SZ`, `600519.SH`).
-- `depth5-timestamp` includes a non-null Beijing-time epoch millisecond `timestamp` on each record.
+- `depth5-timestamp` includes a positive-integer Beijing-time epoch millisecond `timestamp` whenever upstream provides a valid timestamp (optional per `app/router_service.py`).
 - `depth5-level-contract` guarantees every bid/ask volume is an `int` and every level satisfies `(price > 0 and vol > 0)` or `(price == 0 and vol == 0)`.
 
 ## How to get to it (user POV)
@@ -21,7 +21,7 @@ Preconditions:
 - Outbound HTTPS access to Tencent snapshot endpoint (`qt.gtimg.cn`) is available.
 
 - **Drive depth5 endpoint.** Run `.agents/skills/verify-sidecar/scripts/verify_sidecar.sh drive depth5 --run-id "${RUN_ID}"`. Command prints `PASS [depth5] -> /tmp/sidecar-verify-evidence/${RUN_ID}/depth5.json` with exit code `0`.
-- **Inspect proof artifact.** Read `/tmp/sidecar-verify-evidence/${RUN_ID}/depth5.json`. Confirm `http_status == 200`, `row_count == 2`, non-null `timestamp`, integer volumes, and no half-zero `(p > 0, v == 0)` levels.
+- **Inspect proof artifact.** Read `/tmp/sidecar-verify-evidence/${RUN_ID}/depth5.json`. Confirm `http_status == 200`, `row_count == 2`, any present `timestamp` is a positive integer (`timestamps_present` recorded), integer volumes, and no half-zero `(p > 0, v == 0)` levels.
 
 ## Gotchas
 

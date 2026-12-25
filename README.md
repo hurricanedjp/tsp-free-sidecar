@@ -77,13 +77,24 @@ docker run -d --name free-data-sidecar --restart unless-stopped \
   tsp-free-data-sidecar:latest
 ```
 
-### 2. 离线回归测试
+### 2. 离线回归测试与隔离验证
+
+优先使用专属隔离验证脚本（独立 `:verify` 镜像、临时端口 `13022` 与临时空 `/cache`，不触碰线上 `free-data-sidecar` 与生产 `cache/`）一次性跑完 45 项离线单测与 HTTP 契约验证：
+
+```bash
+RUN_ID=$(.agents/skills/verify-sidecar/scripts/verify_sidecar.sh launch)
+.agents/skills/verify-sidecar/scripts/verify_sidecar.sh doctor --run-id "${RUN_ID}"
+.agents/skills/verify-sidecar/scripts/verify_sidecar.sh drive all --run-id "${RUN_ID}"
+.agents/skills/verify-sidecar/scripts/verify_sidecar.sh cleanup --run-id "${RUN_ID}"
+```
+
+如需对已上线容器做快速单测复核，须先确认线上镜像已包含 `tests/helpers.py` 的导入期隔离补丁（`4d94fc8` 及之后构建），否则测试会触碰真实 `/cache` 与 `/tsp_data`：
 
 ```bash
 docker exec free-data-sidecar python -m unittest discover -s tests -v
 ```
 
-`tests/helpers.py` 会在导入 `app.*` 前自动将 `SIDECAR_CACHE_DIR` 与 `TSP_DATA_DIR` 重定向到临时目录，确保测试不触碰真实 `/cache` 或 `/tsp_data`。
+`tests/helpers.py` 会在导入 `app.*` 前自动将 `SIDECAR_CACHE_DIR` 与 `TSP_DATA_DIR` 重定向到临时目录并清除 `QMT_BRIDGE_URL`，确保测试不触碰真实 `/cache`、`/tsp_data` 或外部 QMT 桥。
 
 ### 3. 健康巡检与跨容器联通
 
