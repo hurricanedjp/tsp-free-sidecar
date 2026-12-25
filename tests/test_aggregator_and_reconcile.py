@@ -409,20 +409,21 @@ class ReconcileAndBackfillAsyncTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 res1 = await agg.reconcile_with_tencent(days=1, auto_prune=False)
-            self.assertEqual(res1["written"], {})
-            self.assertIn("2026-12-24", res1["skipped"])
-            self.assertFalse(st.is_day_finalized("2026-12-24"))
-            self.assertTrue((st._daily_dir / "2026-12-24.parquet").exists())
-            self.assertFalse(is_day_partition_healthy("2026-12-24", store=st))
+                self.assertEqual(res1["written"], {})
+                self.assertIn("2026-12-24", res1["skipped"])
+                self.assertFalse(st.is_day_finalized("2026-12-24"))
+                self.assertTrue((st._daily_dir / "2026-12-24.parquet").exists())
+                self.assertFalse(is_day_partition_healthy("2026-12-24", store=st))
 
             with (
                 patch("app.router_service.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=healthy_syms),
                 patch.object(http_sources, "fetch_recent_trading_days", new=AsyncMock(return_value=["2026-12-23", "2026-12-24"])),
             ):
                 fast = await router_service._try_local_1m_fastpath(
                     healthy_syms[:200], "2026-12-24 09:30:00", "2026-12-24 15:00:00", "2026-12-24", datetime(2026, 12, 24, 15, 12), is_bulk=True
                 )
-            self.assertIsNone(fast)
+                self.assertIsNone(fast)
 
             missing_only = set(healthy_syms[:180])
             with (
@@ -438,9 +439,9 @@ class ReconcileAndBackfillAsyncTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ):
                 res2 = await agg.reconcile_with_tencent(days=1, auto_prune=False)
-            self.assertEqual(res2["written"].get("2026-12-24"), 8400)
-            self.assertTrue(st.is_day_finalized("2026-12-24"))
-            self.assertTrue(is_day_partition_healthy("2026-12-24", store=st))
+                self.assertEqual(res2["written"].get("2026-12-24"), 8400)
+                self.assertTrue(st.is_day_finalized("2026-12-24"))
+                self.assertTrue(is_day_partition_healthy("2026-12-24", store=st))
 
     async def test_loop_increments_fail_streak_when_partition_still_unhealthy(self) -> None:
         with temp_storage() as st:
