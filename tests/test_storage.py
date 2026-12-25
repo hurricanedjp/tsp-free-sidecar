@@ -1,16 +1,23 @@
 """ParquetStorage 缓存、原子写入、损坏熔断与临时文件清理回归测试。"""
 from __future__ import annotations
 
+from helpers import make_sample_bars, temp_storage
+
 import time
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from app.config import settings
 from app.storage import ParquetStorage
-from helpers import make_sample_bars, temp_storage
 
 
 class StorageTests(unittest.TestCase):
     """Parquet 分区与按标的缓存边界测试。"""
+
+    def test_settings_isolated_from_real_cache_dir(self) -> None:
+        self.assertNotEqual(settings.cache_dir, Path("/cache"))
+        self.assertNotEqual(settings.tsp_data_dir, Path("/tsp_data"))
 
     def test_df_cache_hit_invalidation_max_days_and_ttl(self) -> None:
         with temp_storage() as st:

@@ -1,13 +1,6 @@
 """多源路由、本地快路径、快照日 K、负缓存与并发锁回归测试。"""
 from __future__ import annotations
 
-import asyncio
-import unittest
-from datetime import datetime
-from unittest.mock import AsyncMock, patch
-
-from app import router_service
-from app.providers.http_sources import http_sources
 from helpers import (
     BJ,
     isolated_calendar_state,
@@ -17,6 +10,14 @@ from helpers import (
     relaxed_finalize_thresholds,
     temp_storage,
 )
+
+import asyncio
+import unittest
+from datetime import datetime
+from unittest.mock import AsyncMock, patch
+
+from app import router_service
+from app.providers.http_sources import http_sources
 
 
 class RouterSyncTests(unittest.TestCase):

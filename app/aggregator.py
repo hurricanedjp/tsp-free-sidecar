@@ -368,10 +368,10 @@ class IntradayAggregator:
                     self._prev_cum[sym] = (cum_vol, cum_amt)
                     continue
                 prev_vol, prev_amt = self._prev_cum.get(sym, (0.0, 0.0))
-                delta_vol = max(0.0, cum_vol - prev_vol)
-                next_vol = max(cum_vol, prev_vol)
-                delta_amt = max(0.0, cum_amt - prev_amt)
-                next_amt = max(cum_amt, prev_amt)
+                delta_vol = cum_vol - prev_vol if cum_vol >= prev_vol else 0.0
+                next_vol = cum_vol if cum_vol >= prev_vol else prev_vol
+                delta_amt = cum_amt - prev_amt if cum_amt >= prev_amt else 0.0
+                next_amt = cum_amt if cum_amt >= prev_amt else prev_amt
                 self._prev_cum[sym] = (next_vol, next_amt)
 
                 sym_map = self._bars.get(sym)

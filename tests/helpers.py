@@ -1,6 +1,9 @@
 """离线回归测试公共夹具与样本构造方法。"""
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -8,9 +11,15 @@ from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from app import router_service
-from app.providers.http_sources import http_sources
-from app.storage import ParquetStorage
+if not os.environ.get("SIDECAR_TEST_ALLOW_REAL_DIRS"):
+    _TEST_ROOT = tempfile.mkdtemp(prefix="sidecar-test-")
+    os.environ["SIDECAR_CACHE_DIR"] = os.path.join(_TEST_ROOT, "cache")
+    os.environ["TSP_DATA_DIR"] = os.path.join(_TEST_ROOT, "tsp_data")
+    atexit.register(shutil.rmtree, _TEST_ROOT, True)
+
+from app import router_service  # noqa: E402
+from app.providers.http_sources import http_sources  # noqa: E402
+from app.storage import ParquetStorage  # noqa: E402
 
 BJ = ZoneInfo("Asia/Shanghai")
 

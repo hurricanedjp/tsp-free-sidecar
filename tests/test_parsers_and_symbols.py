@@ -1,6 +1,8 @@
 """代码标准化、上游报文解析、维表保护与服务入口契约测试。"""
 from __future__ import annotations
 
+from helpers import BJ, make_qq_quote_payload
+
 import logging
 import tempfile
 import time
@@ -25,7 +27,6 @@ from app.providers.http_sources import (
 )
 from app.providers.shares_sync import build_shares_dataframe, parse_eastmoney_equity_rows
 from app.symbols import InstrumentRegistry, normalize_symbol
-from helpers import BJ, make_qq_quote_payload
 
 
 class ParserAndSymbolTests(unittest.TestCase):

@@ -1,6 +1,8 @@
 """盘中聚合、完整度门禁、盘后校准自愈与回填脚本回归测试。"""
 from __future__ import annotations
 
+from helpers import BJ, make_sample_bars, relaxed_finalize_thresholds, temp_storage  # noqa: E402
+
 import unittest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -16,7 +18,6 @@ from app.aggregator import (
 )
 from app.providers.http_sources import http_sources
 from app.storage import ParquetStorage
-from helpers import BJ, make_sample_bars, relaxed_finalize_thresholds, temp_storage
 from scripts import backfill_history
 
 
@@ -322,6 +323,30 @@ class ReconcileAndBackfillAsyncTests(unittest.IsolatedAsyncioTestCase):
                 res = await agg.reconcile_with_tencent(days=5, auto_prune=False)
             self.assertEqual(res["written"].get(day), 26)
             self.assertEqual({r["symbol"] for r in st.read_day_1m(day)}, set(old_syms) | {"920220.BJ"})
+
+    async def test_reconcile_force_overrides_healthy_day_and_empty_skip(self) -> None:
+        with temp_storage() as st:
+            agg = IntradayAggregator()
+            syms = ["600519.SH", "000001.SZ", "920220.BJ"]
+            st.write_day_1m("2026-12-22", make_sample_bars("2026-12-22", syms), finalize=True, auto_prune=False)
+            agg._reconcile_skip_day = "2026-12-24"
+            agg._reconcile_empty_skip_until["920220.BJ"] = 9_999_999_999.0
+            qq_mock = AsyncMock(side_effect=lambda s: (make_sample_bars("2026-12-22", [s]), True))
+
+            with (
+                patch("app.aggregator.storage", st),
+                patch("app.aggregator.registry.all_symbols", return_value=syms),
+                relaxed_finalize_thresholds(bj=1),
+                patch("app.aggregator._bj_now", return_value=datetime(2026, 12, 24, 10, 0)),
+                patch("app.aggregator._trim_malloc"),
+                patch.object(http_sources, "fetch_qq_5d_1m_result", new=qq_mock),
+            ):
+                res = await agg.reconcile_with_tencent(days=5, auto_prune=False, force=True)
+
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["skipped_empty_syms"], 0)
+            self.assertEqual(qq_mock.await_count, 3)
+            self.assertEqual(res["written"].get("2026-12-22"), 6)
 
     async def test_corrupt_finalized_json_aborts_reconcile_before_upstream(self) -> None:
         with temp_storage() as st:
